@@ -14,8 +14,9 @@ comment2tg - дурын сайтын сэтгэгдлийг Telegram суваг 
 
 Сайтуудаа --add-ээр эсвэл sites.json дотор гараар нэмнэ. Энэ файлыг өөрчлөх шаардлагагүй.
 
-Дэмждэг: энгийн HTML сэтгэгдэл, WordPress REST API, JS массиваар ирдэг сэтгэгдэл,
-тусдаа хаягаас (AJAX) ачаалагддаг сэтгэгдэл.
+Дэмждэг: энгийн HTML сэтгэгдэл (классгүй / Tailwind блок ч), WordPress REST API,
+сэтгэгдлийн RSS суваг, <script> доторх JS/JSON (ikon.mn, JSON-LD, Next.js), тусдаа хаягаас
+(AJAX) ачаалагддаг сэтгэгдэл, Disqus. Сайт бүтцээ өөрчилбөл сэтгэгдлийн хэсгийг өөрөө дахин таньна.
 """
 
 import argparse
@@ -128,6 +129,31 @@ def save_state(site_name, state):
     return state
 
 
+def counts_file(site_name):
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", site_name)
+    return os.path.join(STATE_DIR, "%s.counts.json" % safe)
+
+
+def load_counts(site_name):
+    """Мэдээ бүрийн сүүлд харсан сэтгэгдлийн тоо (нүүр хуудсан дээрх тоолуураас)."""
+    p = counts_file(site_name)
+    if not os.path.exists(p):
+        return {}
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_counts(site_name, counts):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = counts_file(site_name) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(counts, f, ensure_ascii=False, indent=0)
+    os.replace(tmp, counts_file(site_name))
+
+
 def sha(text):
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
@@ -138,21 +164,57 @@ def clean(text):
     return re.sub(r"[ \t ]+", " ", text).strip()
 
 
-def fetch(url, settings, session, quiet=False):
-    """Хуудсыг татаж авах (3 удаа оролдоно). quiet=True бол алдааг чимээгүй өнгөрөөнө."""
+def decode_body(r):
+    """
+    Хариуны кодчилолыг зөв тайлна. Өмнө нь зөвхөн таамаглалд (apparent_encoding) найддаг
+    байсан тул богино кирилл хариуг буруу тайлж хог үсэг гаргах эрсдэлтэй байв.
+    Дараалал: сервер зарласан charset -> <meta charset> -> UTF-8 -> таамаглал.
+    """
+    raw = r.content or b""
+    enc = None
+    m = re.search(r"charset=[\"']?([\w.:-]+)", r.headers.get("content-type", ""), re.I)
+    if m:
+        enc = m.group(1)
+    else:
+        m = re.search(rb"<meta[^>]+charset=[\"']?([\w.:-]+)", raw[:6000], re.I)
+        if m:
+            enc = m.group(1).decode("ascii", "ignore")
+    if enc:
+        try:
+            return raw.decode(enc, errors="replace")
+        except LookupError:
+            pass
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    return raw.decode(r.apparent_encoding or "utf-8", errors="replace")
+
+
+def fetch(url, settings, session, quiet=False, xhr=False, referer=None, tries=None, timeout=None):
+    """
+    Хуудсыг татаж авах (3 удаа оролдоно). quiet=True бол алдааг чимээгүй өнгөрөөнө.
+    xhr=True бол хөтчийн AJAX хүсэлт мэт илгээнэ (зарим сайт сэтгэгдлээ зөвхөн тэгэхэд өгдөг).
+    """
     headers = {"User-Agent": settings.get("user_agent", DEFAULT_UA),
-               "Accept-Language": "mn,en;q=0.8"}
+               "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                         "application/json;q=0.9,*/*;q=0.8",
+               "Accept-Language": "mn,en;q=0.8,ru;q=0.6"}
+    if xhr:
+        headers["X-Requested-With"] = "XMLHttpRequest"
+        headers["Accept"] = "text/html,application/json,*/*;q=0.8"
+    if referer:
+        headers["Referer"] = referer
     # Таамаглалын хүсэлт (quiet) ихэвчлэн 404 байдаг тул дахин оролдох нь дэмий цаг.
-    tries = 1 if quiet else 3
-    timeout = settings.get("probe_timeout", 8) if quiet else settings.get("timeout", 25)
+    tries = tries or (1 if quiet else 3)
+    timeout = timeout or (settings.get("probe_timeout", 8) if quiet else settings.get("timeout", 25))
     last = None
     for attempt in range(tries):
         try:
             r = session.get(url, headers=headers, timeout=timeout,
                             verify=settings.get("verify_ssl", True))
             if r.status_code == 200:
-                r.encoding = r.apparent_encoding or r.encoding
-                return r.text
+                return decode_body(r)
             last = "HTTP %s" % r.status_code
         except Exception as e:
             last = str(e)
@@ -256,58 +318,47 @@ def apply_emoji_filter(text):
     return text or None                              # хоосон үлдвэл илгээхгүй
 
 
-def extract_comments(html_text, site, page_url, title_override=None):
-    """Нэг хуудаснаас (эсвэл сэтгэгдлийн фрагментээс) сэтгэгдлүүдийг ялгаж авна."""
-    # Хариу нь JSON бол шууд түүнээс уншина
-    if (html_text or "").lstrip()[:1] in ("{", "["):
-        title = title_override or page_url
-        rows = extract_json_comments(html_text)
-        if rows:
-            log("   JSON хариунаас %d сэтгэгдэл уншлаа" % len(rows))
-        out = []
-        for r in rows:
-            r = dict(r)
-            t = apply_emoji_filter(r["text"])
-            if not t:
-                continue
-            r["text"] = t
-            r["page"], r["title"] = page_url, title
-            out.append(r)
-        return title, out
-
-    soup = BeautifulSoup(html_text, "lxml")
-    title = title_override or pick(soup, site.get("title_selector") or "h1") or page_url
-    c = site.get("comment", {})
-    item_sel = c.get("item")
-
-    # Selector бичээгүй бол автоматаар таниад цээжилнэ (mode: "auto")
-    if not item_sel:
-        det = detect_selectors(html_text, min_items=int(site.get("min_items", 2)))
-        if det:
-            c = {"item": det["item"], "text": det["text"], "author": det["author"],
-                 "date": det["date"], "id_selector": det["id_selector"], "id_attr": det["id_attr"]}
-            site["comment"] = c
-            item_sel = c["item"]
-            log("   авто-танилт: %s / %s (%d сэтгэгдэл)"
-                % (det["item"], det["text"] or "(блок)", det["count"]))
-
+def _finish_rows(rows, page_url, title):
+    """Эможи/утасны шүүлтүүр хэрэглээд хуудасны мэдээллийг нэмнэ."""
     out = []
-    items = []
-    if item_sel:
-        try:
-            items = soup.select(item_sel)
-        except Exception as e:
-            log("  ! selector алдаатай: %s (%s)" % (item_sel, e))
-            items = []
+    for r in rows:
+        r = dict(r)
+        t = apply_emoji_filter(r["text"])
+        if not t:
+            continue                                  # skip горим эсвэл шүүлтүүрээс өөр юу ч үлдсэнгүй
+        r["text"] = t
+        r["page"], r["title"] = page_url, title
+        out.append(r)
+    return out
 
+
+def _evidence_ok(items):
+    """Сэтгэгдлийн шинж (огноо/IP/нэр/цаг) блокуудын ихэнхэд байгаа эсэх."""
+    ev = 0
+    for e in items:
+        t = _txt(e)
+        if (e.find("time") is not None or DATE_TEXT.search(t[:400]) or IP_RE.search(t[:200])
+                or any(AUTHOR_HINT.search(" ".join(x.get("class") or []))
+                       for x in e.find_all(True, limit=40))):
+            ev += 1
+    return ev >= 0.6 * len(items)
+
+
+def _extract_html(soup, c, page_url, title):
+    """Тохиргооны selector-оор HTML-ээс сэтгэгдэл ялгана. Буцаах: (мөрүүд, олдсон блокийн тоо)"""
+    item_sel = c.get("item")
+    try:
+        items = soup.select(item_sel)
+    except Exception as e:
+        log("  ! selector алдаатай: %s (%s)" % (item_sel, e))
+        return [], 0
+    items = [it for it in items if _id_prefix_ok(item_sel, it)]
+    out = []
     for it in items:
         # Сэтгэгдэл бичих форм / дүрмийн анхааруулга бол сэтгэгдэл биш
         if _tokens(it) & FORM_TOKENS or _has_form(it):
             continue
-        if c.get("text"):
-            text = pick(it, c["text"])
-        else:
-            text = clean(it.get_text(" ", strip=True))
+        text = comment_text(it, c)
         if not text:
             continue
         if BOILERPLATE_RE.search(text[:300]) or COUNT_START_RE.match(text):
@@ -316,6 +367,8 @@ def extract_comments(html_text, site, page_url, title_override=None):
         text = clean(re.sub(r"^\s*(?:%s)\s*" % IP_RE.pattern, "", text))
         if not text:
             continue
+        legacy = text                                   # ID-ний хэш өмнөхтэйгээ ижил байх ёстой
+        text = re.sub(r"\s+", " ", text).strip()        # HTML доторх илүү мөр шилжилтийг арилгана
 
         cid = ""
         if c.get("id_selector") and c.get("id_attr"):
@@ -325,7 +378,7 @@ def extract_comments(html_text, site, page_url, title_override=None):
         if not cid:
             cid = clean(str(it.get("id", "")))
         if not cid:
-            cid = "h" + sha(text)                       # ID байхгүй бол текстийн хэшээр
+            cid = "h" + sha(legacy)                     # ID байхгүй бол текстийн хэшээр
 
         date = pick(it, c.get("date"))
         if not date and c.get("date_regex", True):
@@ -344,37 +397,71 @@ def extract_comments(html_text, site, page_url, title_override=None):
             "page": page_url,
             "title": title,
         })
+    return out, len(items)
 
-    # Эможийн шүүлтүүр (ID аль хэдийн бодогдсон тул эможийн жагсаалт өөрчлөгдөхөд
-    # хуучин сэтгэгдэл дахин илгээгдэхгүй)
-    if _EMOJI_LIST and out:
-        cleaned = []
-        for cm in out:
-            t = apply_emoji_filter(cm["text"])
-            if not t:
-                continue                              # skip горим эсвэл эможиос өөр юу ч үлдсэнгүй
-            cm["text"] = t
-            cleaned.append(cm)
-        if len(cleaned) != len(out):
-            log("   эможийн шүүлтүүр: %d сэтгэгдэл хасагдлаа" % (len(out) - len(cleaned)))
-        out = cleaned
 
-    # HTML-ээс олдоогүй бол JS массиваас уншиж үзнэ (ikon.mn гэх мэт сайтууд)
-    if not out and site.get("read_js", True):
-        rows = extract_js_comments(html_text)
+def extract_comments(html_text, site, page_url, title_override=None, fragment=False):
+    """
+    Нэг хуудаснаас (эсвэл сэтгэгдлийн фрагментээс) сэтгэгдлүүдийг ялгаж авна.
+    Дараалал:
+      1) sites.json-д заасан (эсвэл энэ удаа таньсан) selector
+      2) <script> доторх JS/JSON өгөгдөл (ikon.mn, Next.js, JSON-LD ...)
+      3) автомат танилт - тохиргоогүй сайт, эсвэл сайт бүтцээ өөрчилсөн үед (өөрөө засагдана)
+    """
+    body = (html_text or "").lstrip()
+    # Хариу нь JSON бол шууд түүнээс уншина
+    if body[:1] in ("{", "["):
+        title = title_override or page_url
+        rows = extract_json_comments(html_text)
+        if rows and not site.get("_quiet"):
+            log("   JSON хариунаас %d сэтгэгдэл уншлаа" % len(rows))
+        return title, _finish_rows(rows, page_url, title)
+
+    soup = BeautifulSoup(html_text, "lxml")
+    title = title_override or pick(soup, site.get("title_selector") or "h1") or page_url
+    c = site.get("comment") or {}
+    configured = bool(c.get("item")) and not site.get("_auto")
+
+    matched = 0
+    if c.get("item"):
+        out, matched = _extract_html(soup, c, page_url, title)
+        if out:
+            return title, _finish_rows(out, page_url, title)
+
+    # <script> доторх өгөгдөл (var comments = [...], JSON-LD, __NEXT_DATA__ ...)
+    if site.get("read_js", True):
+        rows = extract_js_comments(html_text, soup=soup)
         if rows:
-            log("   JS массиваас %d сэтгэгдэл уншлаа" % len(rows))
-            for r in rows:
-                r = dict(r)
-                t = apply_emoji_filter(r["text"])
-                if not t:
-                    continue
-                r["text"] = t
-                r["page"] = page_url
-                r["title"] = title
-                out.append(r)
+            if not site.get("_quiet"):
+                log("   JS/JSON өгөгдлөөс %d сэтгэгдэл уншлаа" % len(rows))
+            return title, _finish_rows(rows, page_url, title)
 
-    return title, out
+    # Автомат танилт. Тохиргоотой сайт дээр зөвхөн selector нь ЮУ Ч олоогүй үед
+    # (сайт бүтцээ өөрчилсөн байж болзошгүй) болгоомжтойгоор оролдоно.
+    if not site.get("auto_detect", True) or (configured and matched):
+        return title, []
+    full_doc = "<html" in body[:3000].lower()
+    det = detect_selectors(html_text, min_items=int(site.get("min_items", 2)), soup=soup,
+                           relaxed=not configured and not (fragment and full_doc))
+    if not det:
+        return title, []
+    c2 = {k: det[k] for k in ("item", "text", "author", "date", "id_selector", "id_attr")}
+    if configured:
+        try:
+            items = [it for it in soup.select(c2["item"]) if _id_prefix_ok(c2["item"], it)]
+        except Exception:
+            items = []
+        if not items or not _evidence_ok(items):
+            return title, []
+        if not site.get("_quiet"):
+            log("   ! тохиргооны selector ажилласангүй, шинээр таньлаа: %s" % c2["item"])
+    else:
+        site["comment"] = c2                          # энэ ажиллагааны турш цээжилнэ
+        site["_auto"] = True
+        if not site.get("_quiet"):
+            log("   авто-танилт: %s / %s (%d сэтгэгдэл)" % (det["item"], det["text"], det["count"]))
+    out, _ = _extract_html(soup, c2, page_url, title)
+    return title, _finish_rows(out, page_url, title)
 
 
 def extract_wordpress(site, settings, session):
@@ -410,8 +497,31 @@ def extract_wordpress(site, settings, session):
     return out
 
 
-def discover_links(site, settings, session):
-    """Жагсаалтын хуудаснаас мэдээний линкүүдийг цуглуулна."""
+COUNT_TEXT_RE = re.compile(r"^\s*\(?\s*(\d{1,6})\s*\)?\s*(?:сэтгэгдэл\w*|comments?|коммент\w*|хариулт\w*)?\s*$",
+                           re.I)
+
+
+def _link_count(a, href_raw):
+    """Мэдээний жагсаалт дахь "12 сэтгэгдэл" тоолуурыг уншина (байхгүй бол None)."""
+    t = clean(a.get_text(" ", strip=True))
+    m = COUNT_TEXT_RE.match(t)
+    if not m:
+        return None
+    frag = href_raw.split("#", 1)[1] if "#" in href_raw else ""
+    blob = " ".join([frag] + (a.get("class") or [])
+                    + [" ".join(d.get("class") or []) for d in a.find_all(True)])
+    par = a.parent
+    if (has_hint(blob) or re.search(r"сэтгэгдэл|comment|коммент", t, re.I)
+            or (par is not None and has_hint(" ".join(par.get("class") or [])))):
+        return int(m.group(1))
+    return None
+
+
+def discover_links(site, settings, session, counts=None):
+    """
+    Жагсаалтын хуудаснаас мэдээний линкүүдийг цуглуулна (бүгдийг нь, хязгаарыг дуудагч тогтооно).
+    counts (dict) өгвөл мэдээ бүрийн хажууд байгаа сэтгэгдлийн тоолуурыг ч уншина.
+    """
     from urllib.parse import urljoin
     d = site.get("discover") or {}
     urls = []
@@ -423,19 +533,23 @@ def discover_links(site, settings, session):
         sel = d.get("link_selector") or "a[href]"
         pat = re.compile(d["link_pattern"]) if d.get("link_pattern") else None
         for a in soup.select(sel):
-            href = (a.get("href") or "").strip()
-            if not href:
+            href_raw = (a.get("href") or "").strip()
+            if not href_raw:
                 continue
-            # "p/199969" гэх мэт харьцангуй хаягийг ч зөв задлана
-            href = urljoin(list_url, href)
+            # "p/199969" гэх мэт харьцангуй хаягийг ч зөв задлана, "#comments" хэсгийг хасна
+            href = urljoin(list_url, href_raw).split("#")[0]
             if not href.startswith("http"):
                 continue
             if pat and not pat.match(href):
                 continue
+            if counts is not None:
+                n = _link_count(a, href_raw)
+                if n is not None:
+                    counts[href] = max(n, counts.get(href, 0))
             if href not in urls:
                 urls.append(href)
         time.sleep(settings.get("request_delay_seconds", 1.0))
-    return urls[: int(d.get("max_pages", 15))]
+    return urls
 
 
 # ---------------------------------------------------------------- АВТОМАТ ТАНИЛТ
@@ -443,6 +557,19 @@ def discover_links(site, settings, session):
 
 HINT_RE = re.compile(r"comment|setgegdel|coment|koment|reply|discus|otziv|review|feedback"
                      r"|сэтгэгдэл|коммент|хариулт", re.I)
+# Товчилсон нэрс: .cmt, .cmnt-list, .commtext (Hacker News), commentList (camelCase) гэх мэт
+_HINT_SPLIT = re.compile(r"[^0-9A-Za-zЀ-ӿ]+|(?<=[a-z])(?=[A-Z])")
+_HINT_ABBR = re.compile(r"(?:cmn?ts?|comms?|comm(?:text|box|list|item|body|wrap|area|block|tree)"
+                        r"|kom+ent\w*|otzyv\w*)\d*$")
+
+
+def has_hint(blob):
+    """Класс/id/түлхүүрийн нэр 'сэтгэгдэл' гэсэн утгатай эсэх."""
+    if not blob:
+        return False
+    if HINT_RE.search(blob):
+        return True
+    return any(_HINT_ABBR.match(t.lower()) for t in _HINT_SPLIT.split(blob) if t)
 AUTHOR_HINT = re.compile(r"author|user|nick|name|member|profile|owner|нэр|хэрэглэгч", re.I)
 DATE_HINT = re.compile(r"date|time|created|posted|ago|огноо|цаг", re.I)
 DATE_TEXT = re.compile(r"\d{4}[./-]\d{1,2}[./-]\d{1,2}"          # 2024/05/25
@@ -450,7 +577,11 @@ DATE_TEXT = re.compile(r"\d{4}[./-]\d{1,2}[./-]\d{1,2}"          # 2024/05/25
                        r"|\d{1,2}\s+(?:сарын|-р сарын)\s+\d{1,2}"
                        r"|\d+\s*(?:цагийн|минутын|өдрийн|хоногийн)\s*өмнө"
                        r"|өчигдөр|өнөөдөр|уржигдар"
-                       r"|\d+\s*(?:hours?|minutes?|days?)\s*ago", re.I)
+                       r"|\d+\s*(?:hours?|minutes?|mins?|days?|weeks?|months?|years?)\s*ago"
+                       r"|\d+\s*(?:секунд|минут|час|дн|день|недел|месяц|год|лет)\w*\s*назад"
+                       r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b"
+                       r"|\d{1,2}:\d{2}\s*(?:AM|PM)\b"
+                       r"|\d{1,2}:\d{2}(?::\d{2})?\s*$", re.I)
 # IP хаягийг огноо гэж андуурахаас сэргийлнэ (зарим сайт нэрийн оронд IP харуулдаг)
 IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"
                    r"|\b(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b")
@@ -489,7 +620,7 @@ def _sel_from_classes(classes, prefer_hint=True):
     if not classes:
         return None
     if prefer_hint:
-        hinted = [c for c in classes if HINT_RE.search(c)]
+        hinted = [c for c in classes if has_hint(c)]
         if hinted:
             return "." + ".".join(css_escape(c) for c in hinted[:2])
     return "." + ".".join(css_escape(c) for c in classes[:3])
@@ -505,7 +636,7 @@ def _ancestor_hinted(el, levels=4):
         if p is None or getattr(p, "get", None) is None:
             return False
         blob = " ".join(p.get("class") or []) + " " + (p.get("id") or "")
-        if HINT_RE.search(blob):
+        if has_hint(blob):
             return True
         p = p.parent
     return False
@@ -528,36 +659,55 @@ def _depth(el, root):
     return d
 
 
+def _id_attr_names(el):
+    """ID байж болох атрибутууд: id, data-id, data-comment-id, data-comment-id-value ..."""
+    names = [a for a in ID_ATTRS if el.get(a)]
+    for a in el.attrs:
+        if a not in names and a.startswith("data-") and re.search(r"id|key|comment", a):
+            names.append(a)
+    return names
+
+
 def _detect_id(items):
     """Сэтгэгдэл бүрийн давтагдашгүй ID хаанаас авахыг олно -> (selector, attr)."""
     # 1) item дээрөө байна уу
-    for attr in ID_ATTRS:
+    for attr in _id_attr_names(items[0]):
         vals = [clean(str(i.get(attr) or "")) for i in items]
         if all(ID_VALUE.match(v or "") for v in vals) and len(set(vals)) == len(vals):
             return "", attr
     # 2) дотоод элемент дээр байна уу
     for el in items[0].find_all(True):
-        for attr in ID_ATTRS:
+        for attr in _id_attr_names(el):
             val = clean(str(el.get(attr) or ""))
             if not ID_VALUE.match(val or ""):
                 continue
-            sel = _sel_from_classes(el.get("class") or [], prefer_hint=False)
-            if not sel:
-                continue
-            got = []
-            for it in items:
-                e2 = it.select_one(sel)
-                got.append(clean(str(e2.get(attr))) if e2 is not None and e2.get(attr) else "")
-            if all(ID_VALUE.match(g or "") for g in got) and len(set(got)) >= max(2, int(len(items) * 0.9)):
-                return sel, attr
+            sels = []
+            m = re.match(r"^([A-Za-z_-]+)\d+$", val)
+            if attr == "id" and m:                       # id="comment-123" -> [id^="comment-"]
+                sels.append('[id^="%s"]' % m.group(1))
+            s0 = _sel_from_classes(el.get("class") or [], prefer_hint=False)
+            if s0:
+                sels.append(s0)
+            for sel in sels:
+                got = []
+                for it in items:
+                    try:
+                        e2 = it.select_one(sel)
+                    except Exception:
+                        e2 = None
+                    got.append(clean(str(e2.get(attr))) if e2 is not None and e2.get(attr) else "")
+                if (all(ID_VALUE.match(g or "") for g in got)
+                        and len(set(got)) >= max(2, int(len(items) * 0.9))):
+                    return sel, attr
     return "", ""
 
 
-def _child_groups(items):
-    """Сэтгэгдэл бүрийн дотоод элементүүдийг класс-аар нь бүлэглэнэ."""
+def _child_groups(items, own=None):
+    """Сэтгэгдэл бүрийн дотоод элементүүдийг класс-аар нь бүлэглэнэ (хариултынхыг оруулахгүй)."""
     groups = {}
     for idx, it in enumerate(items):
-        for el in it.find_all(True):
+        els = own[id(it)] if own is not None else it.find_all(True)
+        for el in els:
             classes = tuple(c for c in (el.get("class") or []) if c.strip())
             if not classes:
                 continue
@@ -592,17 +742,34 @@ def _has_form(el):
     return False
 
 
+_BLOCK_TAGS = {"div", "li", "article", "section", "p", "ul", "ol", "table", "tbody", "tr", "td",
+               "dl", "dd", "dt", "blockquote", "main", "aside"}
+_ROOT_TAGS = {"div", "li", "article", "section", "ul", "ol", "table", "tbody", "dl", "main", "aside"}
+_SKIP_CHILD_TAGS = {"script", "style", "form", "textarea", "input", "button", "br", "hr", "img",
+                    "svg", "a", "span", "i", "b", "strong", "em", "label", "select", "noscript",
+                    "h1", "h2", "h3", "h4", "h5", "h6", "iframe", "picture", "video"}
+
+
+def _hint_el(el):
+    return has_hint(" ".join(el.get("class") or []) + " " + (el.get("id") or ""))
+
+
 def _find_root(soup):
-    """Сэтгэгдлийн хэсгийн үндсэн хайрцгийг олно (хуудсын өөр хэсгийн класс орохоос сэргийлнэ)."""
+    """
+    Сэтгэгдлийн хэсгийн үндсэн хайрцгийг олно (хуудсын өөр хэсгийн класс орохоос сэргийлнэ).
+    Мэдээний жагсаалт дахь "12 сэтгэгдэл" тоолуур, дүрс (fa-comments) зэргийг тооцохгүй -
+    эс бөгөөс "их сэтгэгдэлтэй мэдээ" жагсаалт жинхэнэ сэтгэгдлийн хэсгийг дарж орхино.
+    """
     best, best_score, best_depth = None, 0, -1
     for el in soup.find_all(True):
-        blob = " ".join(el.get("class") or []) + " " + (el.get("id") or "")
-        if not HINT_RE.search(blob):
+        if el.name not in _BLOCK_TAGS or not _hint_el(el):
             continue
-        if _tokens(el) & FORM_TOKENS:
+        if _tokens(el) & (FORM_TOKENS | NOISE_TOKENS):
             continue
-        score = sum(1 for d in el.find_all(True)
-                    if HINT_RE.search(" ".join(d.get("class") or []) + " " + (d.get("id") or "")))
+        score = 0
+        for d in el.find_all(True):
+            if d.name in _BLOCK_TAGS and _hint_el(d) and not (_tokens(d) & NOISE_TOKENS):
+                score += 1
         depth = len(list(el.parents))
         if score > best_score or (score == best_score and depth > best_depth):
             best, best_score, best_depth = el, score, depth
@@ -632,15 +799,39 @@ def _cohesion(els):
     return (top + nested) / float(len(els))
 
 
-def detect_selectors(html_text, min_items=2):
-    """
-    HTML-ээс сэтгэгдлийн блокуудыг автоматаар олно.
-    Буцаах: {"item","text","author","date","id_selector","id_attr","count","samples"} эсвэл None
-    """
-    soup = BeautifulSoup(html_text, "lxml")
-    root = _find_root(soup)
+def _eval_cand(sel, els, min_items, own_hint=True, bonus=0):
+    """Нэг нэр дэвшигч (selector)-ийг сэтгэгдлийн блок мөн эсэхээр шалгана."""
+    els = [e for e in els if not (_tokens(e) & FORM_TOKENS) and not _has_form(e)]
+    if len(els) < min_items:
+        return None
+    texts = [_txt(e) for e in els]
+    med = _median([len(t) for t in texts])
+    # Ганцхан блок олдсон үед (сэтгэгдэл цөөтэй мэдээ) урт текст шаардана
+    if med < (40 if len(els) < 2 else 20):
+        return None
+    if any(COUNT_HDR_RE.match(t) for t in texts):             # "9 сэтгэгдэл" гэсэн гарчиг
+        return None
+    # Анхааруулга/дүрмийн текст агуулсан бол энэ нь сэтгэгдэл бичих ХЭСЭГ, сэтгэгдэл биш
+    if sum(1 for t in texts if BOILERPLATE_RE.search(t)) >= max(1, len(texts) * 0.5):
+        return None
+    if sum(1 for t in texts if COUNT_START_RE.match(t)) >= max(1, len(texts) * 0.5):
+        return None
+    if _cohesion(els) < 0.6:                                  # эгнээ үүсгэдэггүй = сэтгэгдэл биш
+        return None
+    # Голдуу линкээс бүрдсэн блок = "их сэтгэгдэлтэй мэдээ" гэх мэт жагсаалт, сэтгэгдэл биш
+    ratios = [sum(len(_txt(a)) for a in e.find_all("a")) / float(max(1, len(t)))
+              for e, t in zip(els, texts)]
+    if _median(ratios) > 0.6:
+        return None
+    score = (200 if own_hint else 100) + min(len(els), 60) + bonus
+    if 20 <= med <= 1500:
+        score += 40
+    return {"sel": sel, "els": els, "med": med, "score": score,
+            "count": len(els), "own_hint": own_hint}
 
-    # --- 1. Нэр дэвшигчдийг КЛАСС ТУС БҮРЭЭР үүсгэнэ.
+
+def _class_candidates(root, min_items):
+    """'comment' утгатай класс бүрээр нэр дэвшигч үүсгэнэ."""
     # (Бүтэн класс-багцаар бүлэглэвэл WordPress-ийн even/odd/depth-N ээлжлэлээс болж хуваагдана.)
     tokens = set()
     for el in root.find_all(True):
@@ -648,11 +839,14 @@ def detect_selectors(html_text, min_items=2):
             c = c.strip()
             if c:
                 tokens.add(c)
-
     cands = []
-    for tok in tokens:
+    for tok in sorted(tokens):                  # эрэмбэлсэн: үр дүн ажиллагаа бүрт ижил байна
+        # Сэтгэгдлийн блок нь ӨӨРӨӨ 'comment/сэтгэгдэл' гэсэн утгатай нэртэй байх ёстой.
+        # (Эс бөгөөс .clearfix, .row, .media гэх мэт ерөнхий класс сонгогдож хог гарна.)
+        if not has_hint(tok):
+            continue
         # "comment-warning", "comment_guideline" гэх мэтийг үгээр нь задалж шүүнэ
-        parts = {x for x in re.split(r"[^0-9A-Za-z\u0400-\u04ff]+", tok.lower()) if x}
+        parts = {x for x in re.split(r"[^0-9A-Za-zЀ-ӿ]+", tok.lower()) if x}
         if parts & (NOISE_TOKENS | FORM_TOKENS):
             continue
         sel = "." + css_escape(tok)
@@ -660,41 +854,218 @@ def detect_selectors(html_text, min_items=2):
             els = root.select(sel)
         except Exception:
             continue
-        if len(els) < min_items:
-            continue
+        c = _eval_cand(sel, els, min_items, True, 5 * tok.count("-") + 5 * tok.count("_"))
+        if c:
+            cands.append(c)
+    return cands
 
-        # Сэтгэгдлийн блок нь ӨӨРӨӨ 'comment/сэтгэгдэл' гэсэн утгатай нэртэй байх ёстой.
-        # (Эс бөгөөс .clearfix, .row, .media гэх мэт ерөнхий класс сонгогдож хог гарна.)
-        own_hint = bool(HINT_RE.search(tok))
-        if not own_hint:
-            continue
-        # Сэтгэгдэл бичих формыг ЖАГСААЛТААС хасна (нэр дэвшигчийг бүхэлд нь хаяхгүй)
-        els = [e for e in els if not (_tokens(e) & FORM_TOKENS) and not _has_form(e)]
-        if len(els) < min_items:
-            continue
 
-        texts = [_txt(e) for e in els]
-        med = _median([len(t) for t in texts])
-        # Ганцхан блок олдсон үед (сэтгэгдэл цөөтэй мэдээ) урт текст шаардана
-        if med < (40 if len(els) < 2 else 20):
-            continue
-        if any(COUNT_HDR_RE.match(t) for t in texts):             # "9 сэтгэгдэл" гэсэн гарчиг
-            continue
-        # Анхааруулга/дүрмийн текст агуулсан бол энэ нь сэтгэгдэл бичих ХЭСЭГ, сэтгэгдэл биш
-        if sum(1 for t in texts if BOILERPLATE_RE.search(t)) >= max(1, len(texts) * 0.5):
-            continue
-        if sum(1 for t in texts if COUNT_START_RE.match(t)) >= max(1, len(texts) * 0.5):
-            continue
-        if _cohesion(els) < 0.6:                                  # эгнээ үүсгэдэггүй = сэтгэгдэл биш
-            continue
+# Бүх сэтгэгдлийг багтаасан ЖАГСААЛТЫН хайрцгийн нэрэнд ордог үгс
+LISTISH_TOKENS = {"items", "list", "lists", "container", "wrapper", "wrap", "area", "section",
+                  "holder", "box", "block", "comments", "threads", "all", "listing", "content"}
 
-        score = (200 if own_hint else 0) + min(len(els), 60)
-        if 20 <= med <= 1500:
-            score += 40
-        score += 5 * tok.count("-") + 5 * tok.count("_")
-        cands.append({"sel": sel, "els": els, "med": med, "score": score,
-                      "count": len(els), "own_hint": own_hint})
 
+ID_PREFIX_RE = re.compile(r"^((?:li-|div-)?(?:comment|cmt|cmnt|reply|setgegdel|kommentar)[-_]?)\d+$",
+                          re.I)
+
+
+def _id_candidates(root, min_items):
+    """id="comment-123" хэлбэрийн давтагдах блокууд (класс нь юу ч байсан)."""
+    groups = {}
+    for el in root.find_all(id=True):
+        m = ID_PREFIX_RE.match(el.get("id") or "")
+        if m:
+            groups.setdefault(m.group(1), []).append(el)
+    out = []
+    for prefix, els in groups.items():
+        c = _eval_cand('[id^="%s"]' % prefix, els, min_items, True)
+        if c:
+            out.append(c)
+    return out
+
+
+def _listish(el):
+    """Жагсаалтын хайрцаг шиг нэртэй эсэх (.comment__items, #comments, .comment-list ...)"""
+    blob = (" ".join(el.get("class") or []) + " " + (el.get("id") or "")).lower()
+    return bool(set(re.split(r"[^0-9a-z\u0400-\u04ff]+", blob)) & LISTISH_TOKENS)
+
+
+def _id_prefix_ok(sel, el):
+    """[id^="comment-"] selector нь "comment-form" гэх мэтийг ч барьдаг тул тоотойг нь л үлдээнэ."""
+    m = re.search(r'\[id\^="([^"]+)"\]\s*$', sel or "")
+    if not m:
+        return True
+    return re.match(re.escape(m.group(1)) + r"\d+$", el.get("id") or "") is not None
+
+
+def _simple_sel(el):
+    """Элементийг сонгох энгийн selector: #id (тоо агуулаагүй) эсвэл tag.class"""
+    eid = el.get("id") or ""
+    if eid and not re.search(r"\d{3,}", eid) and re.fullmatch(r"[A-Za-z][\w-]*", eid):
+        return "#" + eid
+    classes = [c for c in (el.get("class") or []) if c.strip()]
+    hinted = [c for c in classes if has_hint(c)]
+    use = hinted[:1] or classes[:2]
+    if use:
+        return el.name + "." + ".".join(css_escape(c) for c in use)
+    return None
+
+
+def _relaxed_eval(soup, root, rsel, par, sig, els, min_items):
+    els = [e for e in els if not _has_form(e) and not (_tokens(e) & FORM_TOKENS)]
+    if len(els) < min_items:
+        return None
+    texts = [_txt(e) for e in els]
+    med = _median([len(t) for t in texts])
+    if med < 25 or med > 4000:
+        return None
+    if len(set(texts)) < 0.8 * len(texts):
+        return None
+    if any(COUNT_HDR_RE.match(t) for t in texts):
+        return None
+    if sum(1 for t in texts if BOILERPLATE_RE.search(t)) >= max(1, len(texts) * 0.5):
+        return None
+    linky = heads = ev = 0
+    for e, t in zip(els, texts):
+        if sum(len(_txt(a)) for a in e.find_all("a")) > 0.5 * max(1, len(t)):
+            linky += 1                                    # голдуу линк = мэдээний жагсаалт
+        if e.find(["h1", "h2", "h3", "h4"]) is not None:
+            heads += 1                                    # гарчигтай = мэдээний карт
+        if (e.find("time") is not None or DATE_TEXT.search(t[:400]) or IP_RE.search(t[:200])
+                or any(AUTHOR_HINT.search(" ".join(x.get("class") or []))
+                       for x in e.find_all(True, limit=40))):
+            ev += 1                                       # огноо/нэр/IP = сэтгэгдлийн шинж
+    n = float(len(els))
+    if linky > 0.3 * n or heads > 0.3 * n or ev < 0.6 * n:
+        return None
+    tag, classes = sig
+    if classes:
+        hinted = [c for c in classes if has_hint(c)]
+        use = (hinted or list(classes))[:2]
+        sel = rsel + " " + tag + "." + ".".join(css_escape(c) for c in use)
+    elif par is root:
+        sel = rsel + " > " + tag
+    else:
+        psel = _simple_sel(par)
+        if not psel:
+            return None
+        sel = rsel + " " + psel + " > " + tag
+    try:
+        got = [g for g in soup.select(sel) if not _has_form(g)]
+    except Exception:
+        return None
+    if not (len(els) <= len(got) <= 1.5 * len(els) + 2):
+        return None
+    return {"sel": sel, "els": got, "med": med, "score": 100 + min(len(got), 60),
+            "count": len(got), "own_hint": False, "relaxed": True}
+
+
+def _relaxed_candidates(soup, min_items):
+    """
+    Сэтгэгдэл бүр 'comment' гэсэн нэргүй (Tailwind гэх мэт) боловч #comments гэх мэт
+    хайрцаг дотор эгнэн байрласан бол таньна. Худал таналтаас сэргийлж огноо/нэр/IP зэрэг
+    сэтгэгдлийн шинж, линк/гарчиг цөөн байхыг шаардана.
+    """
+    roots = []
+    for el in soup.find_all(list(_ROOT_TAGS)):
+        if not _hint_el(el) or (_tokens(el) & (FORM_TOKENS | NOISE_TOKENS)):
+            continue
+        if len(_txt(el)) < 40:
+            continue
+        roots.append(el)
+    out, seen = [], set()
+    for r in roots[:30]:
+        rsel = _simple_sel(r)
+        if not rsel:
+            continue
+        for par in [r] + r.find_all(True, limit=800):
+            kids = par.find_all(True, recursive=False)
+            if len(kids) < min_items:
+                continue
+            groups = {}
+            for k in kids:
+                if k.name in _SKIP_CHILD_TAGS:
+                    continue
+                sig = (k.name, tuple(sorted(c for c in (k.get("class") or []) if c.strip())))
+                groups.setdefault(sig, []).append(k)
+            for sig, els in groups.items():
+                if len(els) < min_items or (id(par), sig) in seen:
+                    continue
+                seen.add((id(par), sig))
+                c = _relaxed_eval(soup, r, rsel, par, sig, els, min_items)
+                if c:
+                    out.append(c)
+    return out
+
+
+def _own_elements(it, item_ids):
+    """Сэтгэгдлийн ӨӨРИЙН элементүүд (дотор нь орсон хариулт-сэтгэгдлүүдийнхийг оруулахгүй)."""
+    out = []
+
+    def walk(node, depth):
+        if depth > 60:
+            return
+        for ch in node.find_all(True, recursive=False):
+            if id(ch) in item_ids:
+                continue
+            out.append(ch)
+            walk(ch, depth + 1)
+
+    walk(it, 0)
+    return out
+
+
+def _residual_text(it, c):
+    """
+    Тусгай текстийн элемент байхгүй үед: блокоос нэр, огноо, товч, хариултуудыг хасаад
+    үлдсэн текстийг сэтгэгдэл гэж авна.
+    """
+    import copy
+    node = copy.copy(it)
+    for sel in (c.get("item"), c.get("author"), c.get("date")):
+        if sel:
+            try:
+                for e in node.select(sel):              # доторх хариулт, нэр, огноо
+                    e.decompose()
+            except Exception:
+                pass
+    for e in node.find_all(["time", "button", "form", "textarea", "input", "select", "script",
+                            "style", "svg", "noscript", "img", "iframe"]):
+        e.decompose()
+    drop_toks = NOISE_TOKENS | FORM_TOKENS | {"author", "date", "time", "meta", "actions", "action",
+                                              "tools", "toolbar", "btn", "button", "rating",
+                                              "username", "nickname", "avatar", "footer", "header"}
+    for e in list(node.find_all(True)):
+        if getattr(e, "decomposed", False) or e.parent is None:
+            continue
+        if _tokens(e) & drop_toks:
+            e.decompose()
+            continue
+        # "posted by Нэр at 4:20 PM on December 16" маягийн огноотой богино мөр
+        et = _txt(e)
+        if et and len(et) < 120 and DATE_TEXT.search(et) and len(DATE_TEXT.sub("", et).strip()) < 45:
+            e.decompose()
+    t = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
+    t = IP_RE.sub(" ", t[:60]) + t[60:]                 # эхэнд байгаа IP хаяг
+    return clean(re.sub(r"\(\s*\)", " ", t))
+
+
+def detect_selectors(html_text, min_items=2, soup=None, relaxed=True):
+    """
+    HTML-ээс сэтгэгдлийн блокуудыг автоматаар олно.
+    Буцаах: {"item","text","author","date","id_selector","id_attr","count","samples"} эсвэл None
+    """
+    if soup is None:
+        soup = BeautifulSoup(html_text, "lxml")
+    root = _find_root(soup)
+
+    # --- 1. Нэр дэвшигчид: 'comment' классууд + id="comment-123" блокууд
+    cands = _class_candidates(root, min_items) + _id_candidates(root, min_items)
+    if not cands and root is not soup:
+        # Үндсэн хайрцгийг буруу сонгосон байж болзошгүй -> бүх хуудсаар дахин хайна
+        cands = _class_candidates(soup, min_items) + _id_candidates(soup, min_items)
+    if not cands and relaxed:
+        cands = _relaxed_candidates(soup, min_items)
     if not cands:
         return None
 
@@ -715,8 +1086,13 @@ def detect_selectors(html_text, min_items=2):
     if len(drop) < len(cands):
         cands = [c for i, c in enumerate(cands) if i not in drop]
 
+    # Ганц блоктой үед жагсаалтын хайрцаг (бүх сэтгэгдлийг агуулагч) түрүүлж сонгогдохгүй
+    for c in cands:
+        if c["count"] == 1 and _listish(c["els"][0]):
+            c["score"] -= 100
+
     # --- 2. Хамгийн гадна талын блокыг сонгоно (сэтгэгдэл бүрийг бүхэлд нь агуулсан)
-    cands.sort(key=lambda c: (-c["score"], -c["count"]))
+    cands.sort(key=lambda c: (-c["score"], -c["count"], c["sel"]))
     best = cands[0]
     for _ in range(4):
         changed = False
@@ -733,23 +1109,37 @@ def detect_selectors(html_text, min_items=2):
             # (Хариултууд эцэг сэтгэгдэл дотор ордог тул тоо нь ойролцоо байх ёстой.)
             if c["count"] * 2 < best["count"]:
                 continue
+            # Ганц сэтгэгдэлтэй хуудсан дээр бүх жагсаалтын хайрцаг ч мөн "1 ширхэг" байдаг.
+            # Түүнийг сонговол дараа нь олон сэтгэгдлээс зөвхөн эхнийх нь л уншигдана.
+            if best["count"] == 1 and _listish(c["els"][0]):
+                continue
             best, changed = c, True
         if not changed:
             break
 
     items = best["els"]
+    item_ids = {id(x) for x in items}
+    own = {id(it): _own_elements(it, item_ids) for it in items}
 
     # --- 3. Сэтгэгдлийн текст хаана байгааг олох (нэр, огноо, товчийг оруулахгүйгээр)
     text_sel = ""
-    kids = _child_groups(items)
-    usable = [(classes, g) for classes, g in kids.items()
-              if len(g["items"]) >= max(2, int(len(items) * 0.7))]
+    kids = _child_groups(items, own)
+    need = 1 if len(items) == 1 else max(2, int(len(items) * 0.7))
+    usable = [(classes, g) for classes, g in kids.items() if len(g["items"]) >= need]
+    # Блокуудын ӨӨРИЙН текстийн нийт урт (хариултуудыг оруулахгүй)
+    own_total = 0
+    for it in items:
+        own_total += len(_txt(it)) - sum(len(_txt(x)) for x in items
+                                         if x is not it and _contains(it, x) and x.parent is not None
+                                         and not any(y is not x and y is not it and _contains(y, x)
+                                                     and _contains(it, y) for y in items))
+    own_total = max(own_total, 1)
     stats = []
     for classes, g in usable:
         # Классын нэрийг ҮГЭЭР нь задлан шүүнэ: "comment-reply-btn" -> {comment, reply, btn}
         toks = set()
         for c0 in classes:
-            toks |= {x for x in re.split(r"[^0-9A-Za-z\u0400-\u04ff]+", c0.lower()) if x}
+            toks |= {x for x in re.split(r"[^0-9A-Za-zЀ-ӿ]+", c0.lower()) if x}
         if toks & (NOISE_TOKENS | FORM_TOKENS):
             continue
         # Бүх сэтгэгдэл дээр ЯГ ИЖИЛ текст гарч байвал энэ нь товчны шошго (сэтгэгдэл биш)
@@ -762,17 +1152,48 @@ def detect_selectors(html_text, min_items=2):
         dated = sum(1 for t in g["texts"] if DATE_TEXT.search(t))
         if dated >= len(g["texts"]) * 0.5 and avg_len <= 40:      # энэ бол огноо
             continue
+        # Дотроо өөр сэтгэгдэл (хариулт) агуулдаг бол текстийн элемент биш
+        if any(_contains(g["el"], x) for x in items):
+            continue
+        # Блокийн текстийн багахан хэсэг л бол (жишээ нь "posted by ... at 4:20 PM") текст биш
+        if sum(len(t) for t in g["texts"]) < 0.3 * own_total:
+            continue
         avg_depth = sum(g["depths"]) / float(len(g["depths"]))
         stats.append((classes, g, avg_len, avg_depth))
 
     # Зарим сайт сэтгэгдлээ классгүй <p> дотор бичдэг
     for tag_sel in ("p",):
-        vals = [pick(it, tag_sel) for it in items]
+        vals = []
+        for it in items:
+            ps = [e for e in own[id(it)] if e.name == tag_sel and _txt(e)]
+            vals.append(_txt(ps[0]) if ps else "")
         got = [v for v in vals if v]
-        if len(got) >= max(2, int(len(items) * 0.7)) and len(set(got)) > 1:
+        if len(got) >= need and (len(set(got)) > 1 or len(items) == 1):
             avg = sum(len(v) for v in got) / float(len(got))
             if avg >= 12:
                 stats.append((("__tag__" + tag_sel,), None, avg, 2.0))
+
+    # Классгүй <div> дотор бичдэг сайтууд (24tsag.mn гэх мэт): байрлалаар нь сонгоно,
+    # жишээ нь ":scope > div:nth-of-type(2)" = блокийн 2 дахь шууд <div>
+    pos = {}
+    for it in items:
+        cnt = {}
+        for ch in it.find_all(True, recursive=False):
+            if id(ch) in item_ids:
+                continue
+            cnt[ch.name] = cnt.get(ch.name, 0) + 1
+            if ch.name in ("div", "p", "span") and not [c0 for c0 in (ch.get("class") or []) if c0.strip()]:
+                if any(_contains(ch, x) for x in items):
+                    continue
+                pos.setdefault((ch.name, cnt[ch.name]), []).append(_txt(ch))
+    for (tg, k), vals in pos.items():
+        got = [v for v in vals if v]
+        if len(got) < need or (len(items) > 1 and len(set(got)) <= 1):
+            continue
+        avg = sum(len(v) for v in got) / float(len(got))
+        dated = sum(1 for v in got if DATE_TEXT.search(v) or IP_RE.search(v))
+        if avg >= 12 and dated < 0.5 * len(got):
+            stats.append((("__tag__:scope > %s:nth-of-type(%d)" % (tg, k),), None, avg, 1.0))
 
     if stats:
         max_len = max(x[2] for x in stats)
@@ -786,7 +1207,7 @@ def detect_selectors(html_text, min_items=2):
                 cand_sel = _sel_from_classes(list(key))
             if cand_sel:
                 ok = sum(1 for it in items if pick(it, cand_sel))
-                if ok >= max(2, int(len(items) * 0.7)):
+                if ok >= need:
                     text_sel = cand_sel
 
     # --- 3b. Текстийн эхэнд нэр/огноо орсон бол доторх <p>-г авч цэвэрлэнэ
@@ -808,11 +1229,11 @@ def detect_selectors(html_text, min_items=2):
     author_sel, date_sel = "", ""
 
     # <time> элемент байвал огноо нь бараг үргэлж тэнд байдаг
-    if sum(1 for it in items if it.find("time") is not None) >= max(2, int(len(items) * 0.7)):
+    if sum(1 for it in items if it.find("time") is not None) >= need:
         date_sel = "time"
 
     for classes, g in kids.items():
-        if len(g["items"]) < max(2, int(len(items) * 0.6)):
+        if len(g["items"]) < (1 if len(items) == 1 else max(2, int(len(items) * 0.6))):
             continue
         blob = " ".join(classes)
         sel = _sel_from_classes(list(classes), prefer_hint=False)
@@ -836,15 +1257,13 @@ def detect_selectors(html_text, min_items=2):
                 and ipish < len(texts) * 0.5 and dated < len(texts) * 0.5):
             author_sel = sel
 
+    # Тусгай текстийн элемент олдоогүй: блокоос нэр/огноо/товчийг хасаад үлдсэнийг авна
+    if not text_sel:
+        text_sel = "@residual"
+
     id_sel, id_attr = _detect_id(items)
 
-    samples = []
-    for it in items[:3]:
-        t = pick(it, text_sel) if text_sel else _txt(it)
-        if t:
-            samples.append(t[:160])
-
-    return {
+    det = {
         "item": best["sel"],
         "text": text_sel,
         "author": author_sel,
@@ -852,137 +1271,529 @@ def detect_selectors(html_text, min_items=2):
         "id_selector": id_sel,
         "id_attr": id_attr,
         "count": len(items),
-        "samples": samples,
     }
+    samples = []
+    for it in items[:3]:
+        t = comment_text(it, det)
+        if t:
+            samples.append(t[:160])
+    det["samples"] = samples
+    return det
 
 
-# --- JavaScript массиваар ирдэг сэтгэгдлүүд (ikon.mn гэх мэт) -----------------
-
-JS_ARRAY_RE = re.compile(
-    r"(?:var|let|const)\s+[A-Za-z_$][\w$]*\s*=\s*(\[\s*\{[\s\S]{40,200000}?\}\s*,?\s*\])\s*;",
-    re.I)
-# Дотроо нэг түвшин {} агуулсан объектыг ч барина (жишээ нь configs: {})
-JS_OBJ_RE = re.compile(r"\{(?:[^{}]|\{[^{}]*\})*\}")
-TEXT_KEYS = ["comment", "text", "body", "message", "content", "setgegdel"]
-NAME_KEYS = ["name", "author", "username", "user", "nick"]
-DATE_KEYS = ["date", "created", "created_at", "time", "datetime", "posted"]
-ID_KEYS = ["id", "comment_id", "commentid", "cid"]
+def comment_text(it, c):
+    """Тохиргооны дагуу нэг сэтгэгдлийн текстийг авна."""
+    sel = c.get("text") or ""
+    if sel == "@residual":
+        return _residual_text(it, c)
+    if sel:
+        return pick(it, sel)
+    return clean(it.get_text(" ", strip=True))
 
 
-def _js_field(obj, keys, numeric=False):
-    for k in keys:
-        if numeric:
-            m = re.search(r"[\"']?\b%s[\"']?\s*:\s*[\"']?(\d+)[\"']?" % re.escape(k), obj)
+# --- JavaScript / JSON доторх сэтгэгдэл ---------------------------------------
+# ikon.mn (var comments = [...]), isee.mn (JSON хаяг), Next.js/Nuxt (__NEXT_DATA__),
+# schema.org JSON-LD ("comment": [...]), Disqus (disqus-threadData) гэх мэт.
+#
+# Өмнө нь JS-ийг regex-ээр задалдаг байсан тул объект дотор 2+ давхар {} орж ирэхэд
+# (ikon.mn 2026 оны сүүлээр configs:{"troll_detect":{"geo":{...}}} нэмсэн) бүх сэтгэгдэл
+# алга болж байв. Одоо жинхэнэ задлагч ашиглана - ямар ч гүн давхаргыг даана.
+
+_IDENT_RE = re.compile(r"[A-Za-z_$À-￿][\w$À-￿]*")
+_NUM_RE = re.compile(r"[-+]?(?:0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)")
+_JS_ESC = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+_JS_CONST = {"true": True, "false": False, "null": None, "undefined": None,
+             "NaN": None, "Infinity": None}
+_STR_STOP = {'"': re.compile(r'["\\\r\n]'), "'": re.compile(r"['\\\r\n]"),
+             "`": re.compile(r"[`\\$]")}
+_HEX = "0123456789abcdefABCDEF"
+
+
+class _JSLit(object):
+    """
+    JavaScript-ийн объект/массив литералыг Python бүтэц болгон задална.
+    Хашилтгүй түлхүүр, '...' мөр, илүү таслал, гүн давхар объект, // тайлбар
+    бүгдийг даана. Ойлгохгүй хэсгийг (функц, new Date() гэх мэт) алгасаад None гэж үзнэ.
+    """
+
+    def __init__(self, s, pos=0, limit=3000000):
+        self.s, self.i = s, pos
+        self.n = min(len(s), pos + limit)
+
+    def fail(self, why="parse"):
+        raise ValueError(why)
+
+    def ws(self):
+        s, n = self.s, self.n
+        while self.i < n:
+            c = s[self.i]
+            if c in " \t\r\n ﻿  ":
+                self.i += 1
+            elif c == "/" and s.startswith("//", self.i):
+                j = s.find("\n", self.i)
+                self.i = n if j < 0 else j + 1
+            elif c == "/" and s.startswith("/*", self.i):
+                j = s.find("*/", self.i + 2)
+                self.i = n if j < 0 else j + 2
+            else:
+                return
+
+    def peek(self):
+        self.ws()
+        return self.s[self.i] if self.i < self.n else ""
+
+    def value(self, depth=0):
+        if depth > 60:
+            self.fail("deep")
+        c = self.peek()
+        if not c:
+            self.fail("eof")
+        start = self.i
+        if c == "{":
+            v = self.obj(depth)
+        elif c == "[":
+            v = self.arr(depth)
+        elif c in "\"'`":
+            v = self.string()
+        elif c.isdigit() or c in "-+.":
+            v = self.number()
         else:
-            m = re.search(r"[\"']?\b%s[\"']?\s*:\s*\"((?:[^\"\\]|\\.)*)\"" % re.escape(k), obj)
-        if m:
-            v = m.group(1)
-            return re.sub(r"\\(.)", lambda x: {"n": " ", "t": " ", "r": " "}.get(x.group(1), x.group(1)), v)
+            m = _IDENT_RE.match(self.s, self.i)
+            if m and m.group(0) in _JS_CONST:
+                self.i = m.end()
+                v = _JS_CONST[m.group(0)]
+            else:
+                v = self.skip_expr()
+        if self.i == start:
+            self.fail("stuck")
+        while isinstance(v, str) and self.peek() == "+":      # "a" + "b"
+            self.i += 1
+            w = self.value(depth + 1)
+            v += w if isinstance(w, str) else ("" if w is None else str(w))
+        return v
+
+    def obj(self, depth):
+        self.i += 1
+        out = {}
+        while True:
+            c = self.peek()
+            if not c:
+                self.fail("eof")
+            if c == "}":
+                self.i += 1
+                return out
+            if c == ",":
+                self.i += 1
+                continue
+            key = None
+            if c in "\"'`":
+                key = self.string()
+            elif c == "[":                                    # [тооцоолсон]: түлхүүр
+                self.skip_group()
+            elif self.s.startswith("...", self.i):            # ...spread
+                self.i += 3
+                self.value(depth + 1)
+                continue
+            else:
+                m = _IDENT_RE.match(self.s, self.i) or _NUM_RE.match(self.s, self.i)
+                if not m:
+                    self.fail("key")
+                key = m.group(0)
+                self.i = m.end()
+            c = self.peek()
+            if c == ":":
+                self.i += 1
+                v = self.value(depth + 1)
+                if key is not None:
+                    out[key] = v
+            elif c == "(":                                    # method() { ... }
+                self.skip_group()
+                if self.peek() == "{":
+                    self.skip_group()
+            elif c in ",}":
+                if key is not None:
+                    out[key] = None                           # {a, b} товчилсон бичиглэл
+            else:
+                self.fail("obj")
+            c = self.peek()
+            if c and c not in ",}":
+                self.skip_expr()                              # a || b гэх мэт үргэлжлэл
+
+    def arr(self, depth):
+        self.i += 1
+        out = []
+        while True:
+            c = self.peek()
+            if not c:
+                self.fail("eof")
+            if c == "]":
+                self.i += 1
+                return out
+            if c == ",":
+                self.i += 1
+                continue
+            out.append(self.value(depth + 1))
+            c = self.peek()
+            if c and c not in ",]":
+                self.skip_expr()
+
+    def number(self):
+        m = _NUM_RE.match(self.s, self.i)
+        if not m:
+            return self.skip_expr()
+        self.i = m.end()
+        t = m.group(0)
+        try:
+            if "x" in t or "X" in t:
+                return int(t, 16)
+            if re.fullmatch(r"[-+]?\d+", t):
+                return int(t)
+            return float(t)
+        except ValueError:
+            return None
+
+    def string(self):
+        s, n = self.s, self.n
+        q = s[self.i]
+        self.i += 1
+        stop = _STR_STOP[q]
+        buf = []
+        while self.i < n:
+            m = stop.search(s, self.i, n)
+            if not m:
+                break
+            buf.append(s[self.i:m.start()])
+            self.i = m.start()
+            c = s[self.i]
+            if c == q:
+                self.i += 1
+                out = "".join(buf)
+                try:                                           # 😀 хосыг эможи болгоно
+                    return out.encode("utf-16", "surrogatepass").decode("utf-16")
+                except UnicodeError:
+                    return out
+            if c == "\\":
+                nx = s[self.i + 1:self.i + 2]
+                if nx == "u" and s[self.i + 2:self.i + 3] == "{":
+                    j = s.find("}", self.i + 3)
+                    try:
+                        buf.append(chr(int(s[self.i + 3:j], 16)))
+                        self.i = j + 1
+                        continue
+                    except ValueError:
+                        pass
+                elif nx == "u":
+                    h = s[self.i + 2:self.i + 6]
+                    if len(h) == 4 and all(ch in _HEX for ch in h):
+                        buf.append(chr(int(h, 16)))
+                        self.i += 6
+                        continue
+                elif nx == "x":
+                    h = s[self.i + 2:self.i + 4]
+                    if len(h) == 2 and all(ch in _HEX for ch in h):
+                        buf.append(chr(int(h, 16)))
+                        self.i += 4
+                        continue
+                elif nx in ("\r", "\n"):                       # мөр үргэлжлүүлэх
+                    self.i += 2
+                    if nx == "\r" and s[self.i:self.i + 1] == "\n":
+                        self.i += 1
+                    continue
+                buf.append(_JS_ESC.get(nx, nx))
+                self.i += 2
+                continue
+            if q == "`":
+                if c == "$" and s.startswith("${", self.i):
+                    self.i += 1
+                    self.skip_group()
+                    continue
+                buf.append(c)
+                self.i += 1
+                continue
+            self.fail("newline")                               # хаагаагүй мөр
+        self.fail("eof")
+
+    def skip_group(self):
+        """Хаалттай хэсгийг ( [...] (...) {...} ) бүхэлд нь алгасна."""
+        s, n = self.s, self.n
+        depth = 0
+        while self.i < n:
+            c = s[self.i]
+            if c in "\"'`":
+                self.string()
+                continue
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth -= 1
+                if depth <= 0:
+                    self.i += 1
+                    return
+            self.i += 1
+        self.fail("eof")
+
+    def skip_expr(self):
+        """Ойлгохгүй илэрхийллийг (функц, new X() ...) таслал/хаалт хүртэл алгасна."""
+        s, n = self.s, self.n
+        while self.i < n:
+            c = s[self.i]
+            if c in "\"'`":
+                self.string()
+                continue
+            if c in "([{":
+                self.skip_group()
+                continue
+            if c in ")]},;":
+                return None
+            self.i += 1
+        return None
+
+
+_JS_ASSIGN_RE = re.compile(
+    r"([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*|\s*\[\s*[\"'][^\"'\]]{1,60}[\"']\s*\])*)"
+    r"\s*(?:=|:)\s*(?=[\[{])")
+_JSON_PARSE_RE = re.compile(r"JSON\.parse\(\s*(?=[\"'`])")
+
+
+def _js_blobs(js, max_tries=300):
+    """Inline JS доторх объект/массив утгуудыг нэртэй нь олно -> [(нэр, утга), ...]"""
+    out = []
+    done_until, tries = 0, 0
+    for m in _JS_ASSIGN_RE.finditer(js):
+        if m.start() < done_until:
+            continue                                          # өмнө задалсан объектын дотор
+        tries += 1
+        if tries > max_tries:
+            break
+        p = _JSLit(js, m.end())
+        try:
+            v = p.value()
+        except (ValueError, RecursionError, IndexError):
+            continue
+        done_until = p.i
+        if isinstance(v, (list, dict)) and v:
+            out.append((m.group(1), v))
+    if "JSON.parse" in js:
+        for m in _JSON_PARSE_RE.finditer(js):
+            p = _JSLit(js, m.end())
+            try:
+                out.append(("JSON.parse", json.loads(p.string())))
+            except Exception:
+                continue
+    return out
+
+
+def _loads_loose(text):
+    """JSON-г уншина; хатуу JSON биш бол JS литерал гэж үзэж задална."""
+    t = (text or "").strip()
+    t = re.sub(r"^\s*(?:<!--|//\s*<!\[CDATA\[|<!\[CDATA\[)", "", t)
+    t = re.sub(r"(?:-->|//\s*\]\]>|\]\]>)\s*$", "", t).strip()
+    if not t:
+        return None
+    try:
+        return json.loads(t)
+    except Exception:
+        pass
+    try:
+        return _JSLit(t).value()
+    except Exception:
+        return None
+
+
+def script_blobs(soup):
+    """HTML доторх <script>-уудаас өгөгдлийн бүтцүүдийг цуглуулна -> [(нэр, утга), ...]"""
+    out = []
+    for sc in soup.find_all("script"):
+        if sc.get("src"):
+            continue
+        typ = (sc.get("type") or "").lower().strip()
+        body = sc.string if sc.string is not None else sc.get_text()
+        if not body or not body.strip():
+            continue
+        if "json" in typ:                    # application/json, application/ld+json, text/json
+            data = _loads_loose(body)
+            if isinstance(data, (list, dict)):
+                out.append((sc.get("id") or typ, data))
+        elif typ in ("", "text/javascript", "application/javascript", "module",
+                     "text/babel", "application/x-javascript"):
+            out.extend(_js_blobs(body))
+    return out
+
+
+# Сэтгэгдлийн текст байх талбарууд. Эхний 6 нь хуучин дараалал (ID-гүй мөрийн хэш тогтвортой байна).
+TEXT_KEYS = ["comment", "text", "body", "message", "content", "setgegdel",
+             "comment_text", "commenttext", "comment_body", "commentbody", "comment_content",
+             "commentcontent", "raw_message", "rawmessage", "msg"]
+# Эдгээр талбартай бол өөр шинжгүйгээр ч сэтгэгдэл гэж үзэж болно
+STRONG_TEXT_KEYS = {"comment", "setgegdel", "comment_text", "commenttext", "comment_body",
+                    "commentbody", "comment_content", "commentcontent", "raw_message", "rawmessage"}
+# Мэдээний жагсаалтын шинж (эдгээр олон бол сэтгэгдэл биш, мэдээ)
+ARTICLE_KEYS = {"title", "headline", "slug", "thumbnail", "thumb", "image", "images", "cover",
+                "excerpt", "summary", "category", "categories", "tags", "featured_image",
+                "featuredimage", "image_url", "imageurl", "permalink", "views", "viewcount"}
+NAME_KEYS = ["name", "author", "author_name", "authorname", "username", "user_name", "user",
+             "nick", "nickname", "full_name", "fullname", "displayname", "display_name", "login"]
+DATE_KEYS = ["date", "created", "created_at", "createdat", "time", "datetime", "posted",
+             "timestamp", "date_created", "datecreated", "datepublished", "published_at",
+             "publishedat", "created_date", "createddate", "date_added", "pubdate"]
+ID_KEYS = ["id", "comment_id", "commentid", "cid", "_id", "uuid", "comment_uuid", "commentuuid"]
+CHILD_KEYS = ["children", "replies", "child", "childs", "answers", "sub_comments",
+              "subcomments", "reply", "comments", "responses"]
+
+
+def _low(d):
+    return {str(k).lower(): v for k, v in d.items()}
+
+
+def _dict_text(low):
+    for k in TEXT_KEYS:
+        v = low.get(k)
+        if isinstance(v, dict):                      # WP REST: {"rendered": "..."}
+            v = v.get("rendered") or v.get("raw") or v.get("text") or v.get("html") or ""
+        if isinstance(v, str) and v.strip():
+            return v
     return ""
 
 
-def extract_js_comments(html_text):
-    """
-    Зарим сайт сэтгэгдлээ HTML биш, JS массиваар өгдөг:
-        var comments = [ { id: 1, name: "...", comment: "...", date: "..." }, ... ];
-    Түүнийг ялгаж авна.
-    """
+def _dict_scalar(low, keys):
+    for k in keys:
+        v = low.get(k)
+        if isinstance(v, bool) or v is None:
+            continue
+        if isinstance(v, (str, int, float)) and str(v).strip():
+            return str(v)
+    return ""
+
+
+def _dict_author(low):
+    for k in NAME_KEYS:
+        v = low.get(k)
+        if isinstance(v, dict):
+            lv = _low(v)
+            v = (lv.get("name") or lv.get("username") or lv.get("displayname")
+                 or lv.get("display_name") or lv.get("nickname") or lv.get("login") or "")
+        if isinstance(v, str) and v.strip():
+            return v
+    return ""
+
+
+def _plain(raw):
+    """HTML/escape-тэй текстийг цэвэр нэг мөр текст болгоно."""
+    t = html.unescape(raw or "")
+    if "<" in t and ">" in t:
+        t = BeautifulSoup(t, "lxml").get_text(" ", strip=True)
+    return clean(re.sub(r"\s+", " ", t))
+
+
+def _looks_comment_list(lst, hinted):
+    """Энэ жагсаалт сэтгэгдлийн жагсаалт мөн үү (мэдээний жагсаалт биш)?"""
+    dicts = [d for d in lst if isinstance(d, dict)]
+    if not dicts or len(dicts) < 0.8 * len(lst):
+        return False
+    sample = dicts[:40]
+    n = float(len(sample))
+    has_text = strong = article = schema = 0
+    for d in sample:
+        low = _low(d)
+        if str(low.get("@type", "")).lower() == "comment":
+            schema += 1
+        if _dict_text(low):
+            has_text += 1
+        if any(isinstance(low.get(k), (str, dict)) and low.get(k) for k in STRONG_TEXT_KEYS):
+            strong += 1
+        if len(ARTICLE_KEYS & set(low)) >= 2:
+            article += 1
+    if has_text < max(1, 0.6 * n):
+        return False
+    if article >= 0.5 * n and strong < 0.5 * n and schema < 0.5 * n:
+        return False
+    return bool(hinted or strong >= 0.6 * n or schema >= 0.6 * n)
+
+
+def _find_comment_lists(node, hinted=False, depth=0, out=None):
+    """JSON/JS бүтэц дотроос сэтгэгдлийн жагсаалтуудыг хайна."""
+    if out is None:
+        out = []
+    if depth > 14 or len(out) > 20:
+        return out
+    if isinstance(node, list):
+        if node and _looks_comment_list(node, hinted):
+            out.append(node)
+            return out                               # хариултуудыг мөр задлахдаа авна
+        for x in node[:400]:
+            if isinstance(x, (list, dict)):
+                _find_comment_lists(x, hinted, depth + 1, out)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            if isinstance(v, (list, dict)):
+                _find_comment_lists(v, hinted or has_hint(str(k)), depth + 1, out)
+    return out
+
+
+def _rows_from_list(lst, out, seen, depth=0):
+    for d in lst:
+        if not isinstance(d, dict):
+            continue
+        low = _low(d)
+        text = _plain(_dict_text(low))
+        if len(text) >= 2:
+            rid = _dict_scalar(low, ID_KEYS)
+            key = rid or ("t" + text)
+            if key not in seen:
+                seen.add(key)
+                out.append({"id": rid,
+                            "text": text,
+                            "author": clean(_plain(_dict_author(low))),
+                            "date": clean(_dict_scalar(low, DATE_KEYS))})
+        if depth < 5:                                # хариултууд (children/replies)
+            for k in CHILD_KEYS:
+                kids = low.get(k)
+                if isinstance(kids, dict):           # {"data": [...]} хэлбэр
+                    kids = next((v for v in kids.values() if isinstance(v, list)), None)
+                if isinstance(kids, list) and kids:
+                    _rows_from_list(kids, out, seen, depth + 1)
+    return out
+
+
+def rows_from_data(data, hinted=False):
+    """Бүтэц доторх хамгийн том сэтгэгдлийн жагсаалтыг мөр болгоно."""
     best = []
-    for m in JS_ARRAY_RE.finditer(html_text):
-        arr = m.group(1)
-        objs = JS_OBJ_RE.findall(arr)
-        rows = []
-        for o in objs:
-            if len(o) < 20:
-                continue
-            text = clean(_js_field(o, TEXT_KEYS))
-            if len(text) < 2:
-                continue
-            text = clean(html.unescape(text))          # &quot; гэх мэтийг буцааж тайлна
-            rows.append({
-                "id": _js_field(o, ID_KEYS, numeric=True) or "h" + sha(text),
-                "text": text,
-                "author": clean(html.unescape(_js_field(o, NAME_KEYS))),
-                "date": clean(_js_field(o, DATE_KEYS)),
-            })
+    for lst in _find_comment_lists(data, hinted):
+        rows = _rows_from_list(lst, [], set())
+        if len(rows) > len(best):
+            best = rows
+    # ID давхардаж байвал (жишээ нь бүгд мэдээний ID-тай) найдваргүй -> текстийн хэш
+    ids = [r["id"] for r in best if r["id"]]
+    unreliable = len(ids) != len(set(ids))
+    for r in best:
+        if unreliable or not r["id"]:
+            r["id"] = "h" + sha(r["text"])
+    return best
+
+
+def extract_js_comments(html_text, soup=None):
+    """
+    Хуудсан доторх <script>-ээс сэтгэгдэл уншина:
+        var comments = [ { id: 1, name: "...", comment: "...", configs: {...} }, ... ];
+        <script type="application/ld+json"> {"comment": [...]} </script>
+        <script id="__NEXT_DATA__" type="application/json"> {...} </script>
+    """
+    if soup is None:
+        soup = BeautifulSoup(html_text, "lxml")
+    best = []
+    for name, data in script_blobs(soup):
+        rows = rows_from_data(data, hinted=has_hint(name))
         if len(rows) > len(best):
             best = rows
     return best
 
 
-# --- JSON-оор ирдэг сэтгэгдлүүд (isee.mn, WordPress REST гэх мэт) -------------
-
-def _json_rows(node, depth=0):
-    """JSON бүтэц дотроос сэтгэгдлийн жагсаалт (текст талбартай dict-үүд) хайна."""
-    if depth > 6:
-        return []
-    if isinstance(node, list):
-        dicts = [x for x in node if isinstance(x, dict)]
-        if len(dicts) >= 1:
-            ok = 0
-            for d in dicts[:5]:
-                keys = {k.lower() for k in d.keys()}
-                if any(k in keys for k in TEXT_KEYS):
-                    ok += 1
-            if ok >= max(1, min(3, len(dicts))):
-                return dicts
-        best = []
-        for x in node:
-            r = _json_rows(x, depth + 1)
-            if len(r) > len(best):
-                best = r
-        return best
-    if isinstance(node, dict):
-        best = []
-        for v in node.values():
-            r = _json_rows(v, depth + 1)
-            if len(r) > len(best):
-                best = r
-        return best
-    return []
-
-
-def _dict_field(d, keys):
-    low = {k.lower(): v for k, v in d.items()}
-    for k in keys:
-        v = low.get(k)
-        if isinstance(v, dict):                      # WP REST: {"rendered": "..."}
-            v = v.get("rendered") or v.get("raw") or ""
-        if isinstance(v, (str, int)) and str(v).strip():
-            return str(v)
-    return ""
-
-
-def extract_json_comments(body):
+def extract_json_comments(body, hinted=True):
     """JSON хариунаас сэтгэгдлүүдийг ялгаж авна (мөн хүүхэд хариултуудыг нь)."""
-    try:
-        data = json.loads(body)
-    except Exception:
+    data = _loads_loose(body)
+    if not isinstance(data, (list, dict)):
         return []
-    rows = _json_rows(data)
-    out = []
-
-    def add(d, depth=0):
-        raw_text = _dict_field(d, TEXT_KEYS)
-        text = clean(BeautifulSoup(html.unescape(raw_text), "lxml").get_text(" ", strip=True))
-        if len(text) >= 2:
-            out.append({
-                "id": _dict_field(d, ID_KEYS) or "h" + sha(text),
-                "text": text,
-                "author": clean(html.unescape(_dict_field(d, NAME_KEYS))),
-                "date": clean(_dict_field(d, DATE_KEYS)),
-            })
-        if depth < 3:                                # хариултууд (children/replies)
-            for k in ("children", "replies", "child", "answers"):
-                kids = d.get(k)
-                if isinstance(kids, list):
-                    for kd in kids:
-                        if isinstance(kd, dict):
-                            add(kd, depth + 1)
-
-    for d in rows:
-        add(d)
-    return out
+    return rows_from_data(data, hinted=hinted)
 
 
 # --- Сэтгэгдлээ тусдаа хаягаас (AJAX) ачаалдаг сайтууд ------------------------
@@ -993,64 +1804,254 @@ ENDPOINT_TMPLS = [
     "{origin}/comments?id={id}",          # isee.mn
     "{origin}/comment/{id}",
     "{origin}/c/{id}",
-    "{origin}/a/{id}/comments/list?size=200",   # unuudur.mn
+    "{origin}/a/{id}/comments/list?size=200",   # polit.mn, 24tsag.mn
     "{origin}/comments/list?id={id}",
+    "{origin}/api/comments?id={id}",
+    "{origin}/api/comments/{id}",
+    "{origin}/comments/list/{id}",
+]
+# Хаягт нь харагддаггүй мэдээний дотоод дугаар (хуудсан дотроос)
+PAGE_ID_RES = [
+    re.compile(r'name=["\'](?:article_id|news_id|post_id|newsid|postid|nid|content_id)["\']'
+               r'[^>]*value=["\'](\d{3,})'),
+    re.compile(r'data-(?:news|post|article|content|item|entry|n)[-_]?id=["\'](\d{3,})'),
+    re.compile(r'["\']?\b(?:newsId|news_id|postId|post_id|articleId|article_id|newsid|nid|contentId)'
+               r'["\']?\s*[:=]\s*["\']?(\d{3,})'),
 ]
 
 
-def guess_comment_endpoints(page_url, only_tmpl=None):
-    """Мэдээний хаягт дугаар байвал сэтгэгдлийн боломжит хаягуудыг үүсгэнэ."""
-    m = re.match(r"(https?://[^/]+)(/.*)?$", page_url)
+def page_ids(page_url, html_text=None):
+    """Мэдээний дугаарууд: эхлээд хаягнаас, дараа нь хуудсан дотроос."""
+    from urllib.parse import urlsplit
+    sp = urlsplit(page_url)
+    ids = []
+    nums = re.findall(r"\d{3,}", sp.path) or re.findall(r"(?:^|&)\w*=(\d{3,})", sp.query)
+    if nums:
+        ids.append(nums[-1])
+    if html_text:
+        for rx in PAGE_ID_RES:
+            for m in rx.finditer(html_text[:500000]):
+                if m.group(1) not in ids:
+                    ids.append(m.group(1))
+                if len(ids) >= 3:
+                    return ids
+    return ids
+
+
+def guess_comment_endpoints(page_url, only_tmpl=None, html_text=None):
+    """Мэдээний дугаараар сэтгэгдлийн боломжит хаягуудыг үүсгэнэ -> [(загвар, хаяг), ...]"""
+    m = re.match(r"(https?://[^/?#]+)", page_url)
     if not m:
         return []
-    origin, path = m.group(1), (m.group(2) or "")
-    nums = re.findall(r"\d{3,}", path)
-    if not nums:
-        return []
-    nid = nums[-1]
+    origin = m.group(1)
+    ids = page_ids(page_url, html_text)
     tmpls = [only_tmpl] if only_tmpl else ENDPOINT_TMPLS
-    return [(t, t.format(origin=origin, id=nid)) for t in tmpls]
+    out = []
+    for nid in ids[:2]:
+        for t in tmpls:
+            u = t.format(origin=origin, id=nid)
+            if all(u != x[1] for x in out):
+                out.append((t, u))
+    return out
+
+
+def expand_comments_url(tmpl, page_url, html_text=None):
+    """sites.json-ийн comments_url загварыг бодит хаяг болгоно ({origin} {id} {url})."""
+    from urllib.parse import quote
+    m = re.match(r"(https?://[^/?#]+)", page_url)
+    origin = m.group(1) if m else ""
+    nid = ""
+    if "{id}" in tmpl:
+        ids = page_ids(page_url, html_text)
+        if not ids:
+            return None
+        nid = ids[0]
+    return (tmpl.replace("{origin}", origin).replace("{id}", nid)
+            .replace("{url}", quote(page_url, safe="")))
+
 
 FRAG_ATTR_RE = re.compile(
-    r'(?:src|href|data-src|data-[a-z-]*url[a-z-]*|data-[a-z-]*value)\s*=\s*"([^"]{3,200})"', re.I)
+    r'(?:src|href|data-src|data-href|data-load|data-endpoint|data-api|data-source|data-remote'
+    r'|data-ajax[a-z-]*|data-[a-z-]*url[a-z-]*|data-[a-z-]*value|hx-get|ic-src)'
+    r'\s*=\s*["\']([^"\']{3,300})["\']', re.I)
+# Скрипт доторх хаяг: $('#comments').load('/comments/31299'), fetch("/api/comments?id=" + id)
+SCRIPT_URL_RE = re.compile(
+    r"""["'`]((?:https?://[^"'`\s<>]{3,160}?|/[^"'`\s<>]{0,160}?)(?:comment|setgegdel)"""
+    r"""[^"'`\s<>]{0,160})["'`]""", re.I)
+# Сэтгэгдэл НИЙТЛЭХ / санал өгөх гэх мэт хаягууд (уншихад хэрэггүй)
+POSTISH_RE = re.compile(r"create|insert|save|submit|comment[-_]?post|/post\b|/add\b|delete|remove"
+                        r"|edit|update|like|vote|report|feed|rss|guideline|rule|policy|journal"
+                        r"|faq|help|login|register|captcha", re.I)
 
 
-def find_fragment_urls(html_text, page_url, limit=3):
+def find_fragment_urls(html_text, page_url, limit=4):
     """Сэтгэгдэл ачаалж буй туслах хаягуудыг (AJAX endpoint) таамаглана."""
     from urllib.parse import urljoin
     out = []
-    for v in FRAG_ATTR_RE.findall(html_text):
-        v = v.strip()
-        if not v or "#" in v or v.lower().startswith(("javascript:", "mailto:", "data:")):
-            continue
-        if re.search(r"\.(jpg|jpeg|png|gif|webp|svg|css|js|woff2?)($|\?)", v, re.I):
-            continue
-        hit = re.search(r"comment|setgegdel|сэтгэгдэл", v, re.I) or re.match(r"^/?c/\d+", v)
-        if not hit:
-            continue
-        if re.search(r"guideline|rule|policy|journal|faq", v, re.I):   # тусламжийн линк
-            continue
+    page_base = page_url.split("#")[0].rstrip("/")
+
+    def add(v):
+        v = html.unescape(v.strip())
+        if not v or "#" in v or v.lower().startswith(("javascript:", "mailto:", "data:", "tel:")):
+            return
+        if re.search(r"\.(jpg|jpeg|png|gif|webp|svg|css|js|mjs|woff2?|ico|mp4|mp3)($|\?)", v, re.I):
+            return
+        if re.search(r"\$\{|\{\{|\}\}|<%|\+", v) or POSTISH_RE.search(v):
+            return
         full = urljoin(page_url, v)
+        if not full.startswith("http") or full.rstrip("/") == page_base:
+            return
         if full not in out:
             out.append(full)
+
+    for v in FRAG_ATTR_RE.findall(html_text):
+        if re.search(r"comment|setgegdel|сэтгэгдэл", v, re.I) or re.match(r"^/?c/\d+", v):
+            add(v)
+    ids = None
+    for m in SCRIPT_URL_RE.finditer(html_text):
+        v = m.group(1)
+        if v.endswith(("=", "/")):
+            # '/comments?id=' + newsId гэх мэт залгаас -> мэдээний дугаарыг залгана
+            if ids is None:
+                ids = page_ids(page_url, html_text)
+            if ids:
+                add(v + ids[0])
+        else:
+            add(v)
     out.sort(key=lambda u: (0 if re.search(r"\d", u) else 1, len(u)))
     return out[:limit]
 
 
+def disqus_url(html_text, page_url):
+    """Disqus ашигладаг сайтын сэтгэгдлийн хаяг (Disqus-ийн embed хуудас нь JSON агуулдаг)."""
+    if "disqus" not in (html_text or "").lower():
+        return None
+    from urllib.parse import urlencode
+    m = (re.search(r"//([a-z0-9-]+)\.disqus\.com/(?:embed|count)\.js", html_text, re.I)
+         or re.search(r"disqus_shortname\s*=\s*['\"]([\w-]+)['\"]", html_text)
+         or re.search(r"data-disqus-shortname=[\"']([\w-]+)[\"']", html_text))
+    if not m or m.group(1).lower() in ("www", "disqus", "c", "a", "go", "help"):
+        return None
+    ident = re.search(r"(?:page\.identifier|disqus_identifier)\s*=\s*['\"]([^'\"]{1,200})['\"]",
+                      html_text)
+    purl = re.search(r"(?:page\.url|disqus_url)\s*=\s*['\"](https?://[^'\"]{1,300})['\"]", html_text)
+    q = {"base": "default", "f": m.group(1).lower(), "t_u": purl.group(1) if purl else page_url,
+         "s_o": "default"}
+    if ident:
+        q["t_i"] = ident.group(1)
+    return "https://disqus.com/embed/comments/?" + urlencode(q)
+
+
+def _title_of(h):
+    m = re.search(r"<title[^>]*>(.*?)</title>", (h or "")[:40000], re.S | re.I)
+    return clean(re.sub(r"\s+", " ", m.group(1))) if m else ""
+
+
+def same_page(fr, raw):
+    """Сервер ямар ч хаягт мэдээний хуудсыг өөрийг нь буцаадаг (catch-all) эсэх."""
+    if "<html" not in (fr or "")[:3000].lower():
+        return False
+    t1 = _title_of(fr)
+    return bool(t1) and t1 == _title_of(raw)
+
+
+# --- RSS сэтгэгдлийн суваг (WordPress /comments/feed/) ------------------------
+
+def feed_rows(xml_text):
+    """RSS/Atom сувгаас сэтгэгдлүүдийг уншина."""
+    try:
+        soup = BeautifulSoup(xml_text, "xml")
+    except Exception:
+        soup = BeautifulSoup(xml_text, "lxml")
+    out = []
+    for it in soup.find_all(["item", "entry"]):
+        def g(*names):
+            for n in names:
+                e = it.find(n)
+                if e is not None:
+                    v = e.get("href") if (n == "link" and e.get("href")) else e.get_text()
+                    if v and v.strip():
+                        return v.strip()
+            return ""
+        text = _plain(g("encoded", "content:encoded", "content", "description", "summary"))
+        if len(text) < 2:
+            continue
+        cid = g("guid", "id", "link")
+        out.append({"id": cid or "h" + sha(text), "text": text,
+                    "author": clean(g("creator", "dc:creator", "name")),
+                    "date": clean(g("pubDate", "published", "updated", "date")),
+                    "page": g("link"), "title": ""})
+    return out
+
+
+def extract_feed(site, settings, session):
+    """mode: "feed" - сайтын сэтгэгдлийн RSS сувгаас уншина (хамгийн хөнгөн арга)."""
+    raw = fetch(site["feed_url"], settings, session)
+    if not raw:
+        return []
+    out = []
+    for r in feed_rows(raw):
+        t = apply_emoji_filter(r["text"])
+        if t:
+            r["text"] = t
+            out.append(r)
+    return out
+
+
+def find_comment_feed(origin, settings, session):
+    """WordPress-ийн сэтгэгдлийн RSS суваг байгаа эсэх -> (хаяг, мөрүүд)"""
+    for path in ("/comments/feed/", "/?feed=comments-rss2"):
+        raw = fetch(origin + path, settings, session, quiet=True)
+        if raw and re.search(r"<(?:rss|feed)\b", raw[:2000]):
+            rows = feed_rows(raw)
+            if rows:
+                return origin + path, rows
+    return None, []
+
+
+# --- Мэдээний линк олох ---------------------------------------------------------
+
+_TRACK_KEYS = re.compile(r"^(?:utm_\w+|fbclid|gclid|yclid|ref|from|source|share|amp|output|lang"
+                         r"|replytocom)$", re.I)
+
+
+def _keep_query(query):
+    """Мэдээний ID агуулсан query-г үлдээнэ (?newsid=123), бусдыг (utm_...) хаяна."""
+    from urllib.parse import parse_qsl, urlencode
+    pairs = [(k, v) for k, v in parse_qsl(query) if not _TRACK_KEYS.match(k)]
+    if not any(re.search(r"\d", v) for _, v in pairs):
+        return ""
+    return urlencode(pairs)
+
+
 def guess_discover(url):
     """Жишээ мэдээний хаягаас нүүр хуудас + линкийн regex-ийг таамаглана."""
-    m = re.match(r"(https?://[^/]+)(/.*)?$", url)
+    from urllib.parse import urlsplit, parse_qsl
+    m = re.match(r"(https?://[^/?#]+)", url)
     origin = m.group(1) if m else url
-    path = (m.group(2) or "/") if m else "/"
-    segs = [s for s in path.split("?")[0].split("#")[0].split("/") if s]
+    sp = urlsplit(url)
+    segs = [s for s in sp.path.split("/") if s]
+    qpat = ""
+    if sp.query:
+        qp = []
+        for k, v in parse_qsl(sp.query):
+            if _TRACK_KEYS.match(k):
+                continue
+            qp.append(re.escape(k) + "=" + (r"\d+" if v.isdigit() else r"[^&#]+"))
+        if qp:
+            qpat = r"\?" + "&".join(qp)
+    tail = qpat if qpat else "/?"
     if not segs:
-        p = "^" + re.escape(origin) + "/[^/?#]+/?$"
+        p = ("^" + re.escape(origin) + "/?" + qpat + "$") if qpat else \
+            ("^" + re.escape(origin) + "/[^/?#]+/?$")
         return origin, p, p
     parts = []
     for i, s in enumerate(segs):
         last = (i == len(segs) - 1)
         if re.fullmatch(r"\d+", s):
             parts.append(r"\d+")
+        elif last and qpat:
+            parts.append(re.escape(s))                    # index.php?newsid=123
         elif last:
             if re.fullmatch(r"[a-z0-9]+", s):
                 parts.append(r"[a-z0-9]{%d,%d}" % (max(1, len(s) - 2), len(s) + 4))
@@ -1058,18 +2059,20 @@ def guess_discover(url):
                 parts.append(r"[A-Za-z0-9\-_%.Ѐ-ӿ]+")
         else:
             parts.append(re.escape(s))
-    strict = "^" + re.escape(origin) + "/" + "/".join(parts) + "/?$"
-    loose_parts = parts[:-1] + [r"[^/?#]+"]
-    loose = "^" + re.escape(origin) + "/" + "/".join(loose_parts) + "/?$"
+    strict = "^" + re.escape(origin) + "/" + "/".join(parts) + tail + "$"
+    loose_parts = parts if qpat else parts[:-1] + [r"[^/?#]+"]
+    loose = "^" + re.escape(origin) + "/" + "/".join(loose_parts) + tail + "$"
     return origin, strict, loose
 
 
 def _url_shape(u):
     """Линкийн 'хэлбэр' - мэдээ болон цэсний линкийг ялгахад ашиглана."""
-    from urllib.parse import urlsplit
-    segs = [x for x in urlsplit(u).path.strip("/").split("/") if x]
+    from urllib.parse import urlsplit, parse_qsl
+    sp = urlsplit(u)
+    segs = [x for x in sp.path.strip("/").split("/") if x]
     last = segs[-1] if segs else ""
-    return (len(segs), bool(re.search(r"\d", last)), min(len(last) // 8, 3))
+    qk = tuple(sorted(k for k, _ in parse_qsl(sp.query)))
+    return (len(segs), bool(re.search(r"\d", last)), min(len(last) // 8, 3), qk)
 
 
 def discover_article_urls(origin, settings, session, limit=40):
@@ -1096,9 +2099,10 @@ def discover_article_urls(origin, settings, session, limit=40):
             continue
         if re.search(r"\.(jpg|jpeg|png|gif|webp|svg|css|js|pdf|xml|rss|zip)$", sp.path, re.I):
             continue
-        if len(sp.path.strip("/")) < 2:
+        q = _keep_query(sp.query)                        # index.php?newsid=123 хэлбэрийг ч авна
+        if len(sp.path.strip("/")) < 2 and not q:
             continue
-        full = "%s://%s%s" % (sp.scheme, sp.netloc, sp.path)
+        full = "%s://%s%s%s" % (sp.scheme, sp.netloc, sp.path, ("?" + q) if q else "")
         if full in seen:
             continue
         seen.add(full)
@@ -1119,7 +2123,10 @@ def pattern_from_links(origin, sample_url, links, min_group=2, max_prefix=3):
     Жишээ: ^https://ikon\.mn/(n|opinion)/[a-z0-9]{2,8}/?$
     """
     from urllib.parse import urlsplit
-    segs = [x for x in urlsplit(sample_url).path.strip("/").split("/") if x]
+    sp0 = urlsplit(sample_url)
+    if sp0.query:
+        return None
+    segs = [x for x in sp0.path.strip("/").split("/") if x]
     if len(segs) < 2:
         return None
     last = segs[-1]
@@ -1150,120 +2157,139 @@ def pattern_from_links(origin, sample_url, links, min_group=2, max_prefix=3):
     return "^" + re.escape(origin) + "/" + alt + "/" + lastpat + "/?$"
 
 
-def cmd_add(url, cfg, settings, name=None):
-    """--add: линк өгөхөд сайтыг автоматаар таниад sites.json руу нэмнэ."""
-    session = requests.Session()
-    host = re.sub(r"^https?://(www\.)?", "", url).split("/")[0]
+# --- Шинэ сайт таних -----------------------------------------------------------
+
+def _caching_session_factory():
+    """Хайлтын үед нэг хуудсыг давтан татахгүйн тулд хуваалцсан кэштэй session."""
+    import threading
+    cache, lock = {}, threading.Lock()
+
+    class _CS(requests.Session):
+        def get(self, url, **kw):
+            key = (url, (kw.get("headers") or {}).get("X-Requested-With", ""))
+            with lock:
+                if key in cache:
+                    return cache[key]
+            r = requests.Session.get(self, url, **kw)
+            _ = r.content
+            with lock:
+                cache[key] = r
+            return r
+    return _CS
+
+
+def find_site_config(url, settings, session=None, name=None):
+    """
+    Линкээс сайтын тохиргоог автоматаар гаргана (sites.json-д БИЧИХГҮЙ).
+    Буцаах: (block эсвэл None, info)   info = {url, n, src, samples}
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    session = session or requests.Session()
+    if not re.match(r"https?://", url):
+        url = "https://" + url.lstrip("/")
+    host = re.sub(r"^https?://(www\.)?", "", url).split("/")[0].split("?")[0]
     name = name or host
-    origin = re.match(r"(https?://[^/]+)", url).group(1)
+    origin = re.match(r"(https?://[^/?#]+)", url).group(1)
+    info = {"url": None, "n": 0, "src": "", "samples": []}
+    base_filter = {"min_length": 2, "include_keywords": [], "exclude_keywords": []}
 
-    if any(s.get("name") == name for s in cfg.get("sites", [])):
-        log("'%s' аль хэдийн sites.json дотор байна. Нэрийг --name-ээр өөрчилнө үү." % name)
-        return
+    # 1) WordPress REST API (хамгийн найдвартай, сайтын бүх шинэ сэтгэгдэл нэг дор)
+    wp = fetch(origin + "/wp-json/wp/v2/comments?per_page=5", settings, session, quiet=True,
+               timeout=settings.get("timeout", 25))
+    if wp and wp.lstrip().startswith("["):
+        rows = extract_json_comments(wp)
+        if rows:
+            info.update(url=origin, n=len(rows), src="wordpress",
+                        samples=[r["text"][:130] for r in rows[:3]])
+            return ({"name": name, "enabled": True, "mode": "wordpress", "base_url": origin,
+                     "per_page": 20, "newest_first": True, "filter": base_filter}, info)
 
-    # 1) WordPress эсэхийг эхлээд шалгана (хамгийн хялбар зам)
-    wp = fetch(origin + "/wp-json/wp/v2/comments?per_page=2", settings, session, quiet=True)
-    if wp and wp.strip().startswith("["):
-        try:
-            data = json.loads(wp)
-        except Exception:
-            data = []
-        if data:
-            block = {"name": name, "enabled": True, "mode": "wordpress",
-                     "base_url": origin, "per_page": 20, "newest_first": True,
-                     "filter": {"min_length": 2, "include_keywords": [], "exclude_keywords": []}}
-            cfg.setdefault("sites", []).append(block)
-            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
-            log("OK: '%s' WordPress сайт гэж танигдлаа. Selector хэрэггүй." % name)
-            log("    sites.json-д нэмэгдлээ. Одоо: python forwarder.py --site %s --once --dry-run" % name)
-            return
+    # 2) Сэтгэгдлийн RSS суваг (WordPress REST хаалттай ч энэ нь ихэвчлэн нээлттэй)
+    feed_url, frows = find_comment_feed(origin, settings, session)
+    feed_block = None
+    if feed_url:
+        feed_block = {"name": name, "enabled": True, "mode": "feed", "feed_url": feed_url,
+                      "newest_first": True, "filter": base_filter}
+        if len(frows) >= 2:
+            info.update(url=feed_url, n=len(frows), src="feed",
+                        samples=[r["text"][:130] for r in frows[:3]])
+            return feed_block, info
 
-    # 2) Энгийн сайт - selector / JS массив / тусдаа хаягийг автоматаар шалгана.
-    #    Өгсөн хуудсанд сэтгэгдэл байхгүй бол нүүрнээс нь сэтгэгдэлтэй мэдээ ХАЙЖ олно.
-    probe = {"name": name, "mode": "auto", "title_selector": "h1"}
-    tries, cs, found_url, src, title = [], [], None, "", ""
+    # 3) Мэдээнүүдийг зэрэг шалгаж сэтгэгдэлтэйг нь олно
+    all_links = discover_article_urls(origin, settings, session, limit=200)
+    cands = []
     if len(url.rstrip("/")) > len(origin):
-        tries.append(url)
+        cands.append(url)
+    # Хамгийн түгээмэл 3 хэлбэрийн линкийг ээлжлүүлнэ (жишээ нь /user/123 олон байлаа ч
+    # бүх оролдлогоо түүнд зарцуулахгүй, /2155/post-title хэлбэрийг ч шалгана)
+    groups, order = {}, []
+    for u in all_links:
+        k = _url_shape(u)
+        if k not in groups:
+            groups[k] = []
+            order.append(k)
+        groups[k].append(u)
+    mixed = []
+    top = order[:3]
+    for i in range(max([len(groups[k]) for k in top] or [0])):
+        for k in top:
+            if i < len(groups[k]):
+                mixed.append(groups[k][i])
+    for k in order[3:]:
+        mixed += groups[k]
+    cands += [a for a in mixed if a not in cands]
+    cands = cands[:int(settings.get("add_max_tries", 24))]
+    log("   %d мэдээ шалгаж байна (сэтгэгдэлтэйг нь хайна)..." % len(cands))
 
-    arts = []
+    CS = _caching_session_factory()
+    shared_fails = {}
+    budget = time.time() + float(settings.get("add_budget", 300))
 
-    def _try(cand, min_items):
-        """Нэг мэдээг шалгана. Бүтэлгүй бол таамгуудыг цэвэрлэнэ."""
-        probe["min_items"] = min_items
-        t, rows, source = harvest(cand, probe, settings, session)
-        # 1-р үе шатанд 2+ сэтгэгдэлтэй мэдээ л хэрэгтэй (JS/JSON замд ч мөн адил)
-        if min_items >= 2 and len(rows) < 2:
-            rows = []
-        # Бүх "сэтгэгдэл" ижил текст = товчны шошгыг барьсан байна
+    def work(cand, min_items):
+        if time.time() > budget:
+            return cand, [], "", None
+        probe = {"name": name, "mode": "auto", "title_selector": "h1", "min_items": min_items,
+                 "_quiet": True, "_tmpl_fails": shared_fails}
+        sess = CS()
+        try:
+            _, rows, src = harvest(cand, probe, settings, sess)
+        except Exception:
+            return cand, [], "", None
+        finally:
+            sess.close()
         if len(rows) >= 3 and len({r["text"] for r in rows}) <= 1:
-            log("   (буруу таналт: бүх текст ижил байна, үргэлжлүүлэн хайж байна)")
-            rows = []
-        if not rows:
-            probe.pop("comment", None)
-            probe.pop("_probe_fail", None)
-        return t, rows, source
+            rows = []                                   # бүх текст ижил = товчны шошго
+        return cand, rows, src, probe
 
-    # 1-р үе шат: 2+ сэтгэгдэлтэй мэдээ хайна (тэндээс л зөв бүтэц сурч болно)
-    for cand in tries:
-        title, cs, src = _try(cand, 2)
-        if cs:
-            found_url = cand
+    best = None
+    for min_items in (2, 1):
+        with ThreadPoolExecutor(max_workers=int(settings.get("add_workers", 4))) as ex:
+            futs = [ex.submit(work, c, min_items) for c in cands]
+            for f in as_completed(futs):
+                cand, rows, src, probe = f.result()
+                if len(rows) >= min_items and (best is None or len(rows) > best[0]):
+                    best = (len(rows), cand, rows, src, probe)
+                if best and best[0] >= 2:
+                    for g in futs:
+                        g.cancel()
+                    break
+        if best:
             break
+        if min_items == 2:
+            log("   2+ сэтгэгдэлтэй мэдээ олдсонгүй, ганц сэтгэгдэлтэйг ч зөвшөөрч дахин шалгаж байна")
 
-    if not cs:
-        log("Тэр хуудсанд сэтгэгдэл алга. Сайтаас сэтгэгдэлтэй мэдээ хайж байна...")
-        arts = discover_article_urls(origin, settings, session)
-        log("   %d мэдээний линк олдлоо, ээлжлэн шалгаж байна" % len(arts))
-        max_tries = int(settings.get("add_max_tries", 20))
-        for pass_no, min_items in ((1, 2), (2, 1)):
-            checked = 0
-            for cand in arts:
-                if cand in tries:
-                    continue
-                checked += 1
-                if checked > max_tries:
-                    break
-                title, cs, src = _try(cand, min_items)
-                if cs:
-                    found_url = cand
-                    log("   сэтгэгдэлтэй мэдээ олдлоо: %s%s"
-                        % (cand, "" if min_items > 1 else "  (зөвхөн 1 сэтгэгдэлтэй)"))
-                    break
-                time.sleep(settings.get("request_delay_seconds", 1.0))
-            if cs:
-                break
-            if pass_no == 1:
-                log("   2+ сэтгэгдэлтэй мэдээ олдсонгүй, ганц сэтгэгдэлтэйг ч зөвшөөрч дахин хайж байна")
+    if not best:
+        if feed_block:                                  # RSS-д ганц сэтгэгдэл байсан
+            info.update(url=feed_url, n=len(frows), src="feed",
+                        samples=[r["text"][:130] for r in frows[:3]])
+            return feed_block, info
+        return None, info
 
-    if not cs:
-        log("Энэ сайтаас сэтгэгдэл олж чадсангүй.")
-        log("Шалтгаан: (а) шалгасан мэдээнүүдэд сэтгэгдэл байхгүй, эсвэл")
-        log("          (б) сэтгэгдэл нь Facebook/Disqus эсвэл POST-оор ирдэг (уншиж болохгүй).")
-        log("-> Сэтгэгдэлтэй ТОДОРХОЙ мэдээний линкийг шууд өгч үзнэ үү.")
-        return
-
-    url = found_url or url
-    _, pattern, loose = guess_discover(url)
-
-    det = probe.get("comment") or {}
-    log("Сэтгэгдэл олдлоо: %d ширхэг" % len(cs))
-    if det.get("item"):
-        log("   блок  : %s" % det["item"])
-        log("   текст : %s" % (det.get("text") or "(блок бүхэлдээ)"))
-        log("   ID    : %s [%s]" % (det.get("id_selector") or "(блок дээр)",
-                                    det.get("id_attr") or "текстийн хэш"))
-    else:
-        log("   бүтэц : сэтгэгдлийг JS/тусдаа хаягаас уншина (selector хэрэггүй)")
-    if src.startswith("http"):
-        log("   эх сурвалж: %s" % src)
-    for cm in cs[:3]:
-        log("   жишээ: %s" % cm["text"][:130])
+    n, found_url, rows, src, probe = best
+    info.update(url=found_url, n=n, src=src, samples=[r["text"][:130] for r in rows[:3]])
 
     # Мэдээний линкийн загвар нүүр хуудсан дээр хэр олон линктэй таарч байгааг шалгана
-    all_links = arts or discover_article_urls(origin, settings, session, limit=200)
-    if len(all_links) < 40:
-        all_links = discover_article_urls(origin, settings, session, limit=200)
+    _, pattern, loose = guess_discover(found_url)
     hits = sum(1 for l in all_links if re.match(pattern, l))
     if hits < 3:
         loose_hits = sum(1 for l in all_links if re.match(loose, l))
@@ -1272,13 +2298,12 @@ def cmd_add(url, cfg, settings, name=None):
     if hits < 10 and all_links:
         # Сурсан мэдээ маань цөөхөн хэсэгт байжээ. Нүүр хуудсан дээрх бусад
         # ижил хэлбэрийн хэсгүүдийг нэгтгэж илүү өргөн загвар үүсгэе.
-        p2 = pattern_from_links(origin, url, all_links)
+        p2 = pattern_from_links(origin, found_url, all_links)
         if p2:
             h2 = sum(1 for l in all_links if re.match(p2, l))
             if h2 > hits:
                 pattern, hits = p2, h2
-                log("   (загварыг нүүр хуудасны зонхилох хэсгүүдээс өргөтгөлөө)")
-    log("   мэдээний линкийн загвар: %s  (нүүрэн дээр %d таарлаа)" % (pattern, hits))
+    info["pattern"], info["pattern_hits"] = pattern, hits
 
     block = {
         "name": name,
@@ -1288,11 +2313,60 @@ def cmd_add(url, cfg, settings, name=None):
         "title_selector": "h1",
         "discover": {"from": [origin + "/"], "link_selector": "a[href]",
                      "link_pattern": pattern, "max_pages": 20},
-        "pages": [url],
-        "filter": {"min_length": 2, "include_keywords": [], "exclude_keywords": []},
+        "pages": [found_url],
+        "filter": base_filter,
     }
+    det = (probe or {}).get("comment") or {}
     if det.get("item"):
-        block["comment"] = det
+        block["comment"] = {k: det.get(k, "") for k in
+                            ("item", "text", "author", "date", "id_selector", "id_attr")}
+    if (probe or {}).get("_tmpl"):
+        block["comments_url"] = probe["_tmpl"]          # сэтгэгдлийн хаягийн загвар
+    return block, info
+
+
+def cmd_add(url, cfg, settings, name=None):
+    """--add: линк өгөхөд сайтыг автоматаар таниад sites.json руу нэмнэ."""
+    if not re.match(r"https?://", url):
+        url = "https://" + url.lstrip("/")
+    host = re.sub(r"^https?://(www\.)?", "", url).split("/")[0].split("?")[0]
+    name = name or host
+    if any(s.get("name") == name for s in cfg.get("sites", [])):
+        log("'%s' аль хэдийн sites.json дотор байна. Нэрийг --name-ээр өөрчилнө үү." % name)
+        return
+    log("Шалгаж байна: %s" % url)
+    block, info = find_site_config(url, settings, name=name)
+    if not block:
+        log("Энэ сайтаас сэтгэгдэл олж чадсангүй.")
+        log("Шалтгаан: (а) шалгасан мэдээнүүдэд сэтгэгдэл байхгүй, эсвэл")
+        log("          (б) сэтгэгдэл нь Facebook-ээр эсвэл нэвтэрсэн хэрэглэгчид л харагддаг.")
+        log("-> Сэтгэгдэлтэй ТОДОРХОЙ мэдээний линкийг шууд өгч үзнэ үү.")
+        return
+
+    mode = block["mode"]
+    log("Сэтгэгдэл олдлоо: %d ширхэг  (%s)" % (info["n"], info["url"]))
+    if mode == "wordpress":
+        log("   арга : WordPress API - сайтын бүх шинэ сэтгэгдэл нэг дор (selector хэрэггүй)")
+    elif mode == "feed":
+        log("   арга : сэтгэгдлийн RSS суваг - %s" % block["feed_url"])
+    else:
+        det = block.get("comment") or {}
+        if det.get("item"):
+            log("   блок  : %s" % det["item"])
+            log("   текст : %s" % (det.get("text") or "(блок бүхэлдээ)"))
+            log("   ID    : %s [%s]" % (det.get("id_selector") or "(блок дээр)",
+                                        det.get("id_attr") or "текстийн хэш"))
+        else:
+            log("   бүтэц : хуудсан доторх JS/JSON өгөгдлөөс уншина (selector хэрэггүй)")
+        if info["src"].startswith("http"):
+            log("   эх сурвалж: %s" % info["src"])
+        if block.get("comments_url"):
+            log("   сэтгэгдлийн хаяг: %s" % block["comments_url"])
+        log("   мэдээний линкийн загвар: %s  (нүүрэн дээр %d таарлаа)"
+            % (info.get("pattern"), info.get("pattern_hits", 0)))
+    for t in info["samples"][:3]:
+        log("   жишээ: %s" % t)
+
     cfg.setdefault("sites", []).append(block)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -1303,8 +2377,8 @@ def cmd_add(url, cfg, settings, name=None):
 def harvest(url, site, settings, session):
     """
     Нэг хуудаснаас сэтгэгдэл цуглуулна:
-      1) HTML доторх selector-оор,  2) JS массиваас,
-      3) олдохгүй бол сэтгэгдлээ тусдаа хаягаас (AJAX) ачаалдаг эсэхийг шалгана.
+      1) HTML болон <script> доторх өгөгдлөөс,
+      2) олдохгүй бол сэтгэгдлээ тусдаа хаягаас (AJAX, Disqus) ачаалдаг эсэхийг шалгана.
     Буцаах: (title, comments, source)
     """
     raw = fetch(url, settings, session)
@@ -1316,26 +2390,41 @@ def harvest(url, site, settings, session):
     if not site.get("follow_ajax", True):
         return title, [], "empty"
 
-    tmpl = site.get("_tmpl")
-    cands = []
-    if tmpl:                                   # өмнө нь ажилласан загварыг эхэлж оролдоно
-        cands += guess_comment_endpoints(url, only_tmpl=tmpl)
-    # Цээжилсэн загвар энэ хаягт тохирохгүй байж болно (жишээ нь дугааргүй хаяг),
-    # тиймээс хуудсан доторх холбоосуудаас ҮРГЭЛЖ давхар хайна.
-    have = {c[1] for c in cands}
-    cands += [(None, u) for u in find_fragment_urls(raw, url) if u not in have]
-    if not tmpl and site.get("probe_endpoints", True) and site.get("_probe_fail", 0) < 3:
-        have = {c[1] for c in cands}
-        cands += [c for c in guess_comment_endpoints(url) if c[1] not in have]
+    cands, have = [], set()
 
+    def add(t, u):
+        if u and u not in have:
+            have.add(u)
+            cands.append((t, u))
+
+    if site.get("comments_url"):                     # sites.json-д заасан сэтгэгдлийн хаяг
+        add(None, expand_comments_url(site["comments_url"], url, raw))
+    tmpl = site.get("_tmpl")
+    if tmpl:                                         # өмнө нь ажилласан загварыг эхэлж оролдоно
+        for t, u in guess_comment_endpoints(url, only_tmpl=tmpl, html_text=raw):
+            add(t, u)
+    # Цээжилсэн загвар энэ хаягт тохирохгүй байж болно (жишээ нь дугааргүй хаяг),
+    # тиймээс хуудсан доторх холбоос/скриптээс ҮРГЭЛЖ давхар хайна.
+    for u in find_fragment_urls(raw, url):
+        add(None, u)
+    add(None, disqus_url(raw, url))
+    if not tmpl and site.get("probe_endpoints", True) and site.get("_probe_fail", 0) < 3:
+        for t, u in guess_comment_endpoints(url, html_text=raw):
+            add(t, u)
+
+    fails = site.setdefault("_tmpl_fails", {})
     for t, frag in cands:
-        fr = fetch(frag, settings, session, quiet=True)
-        if not fr:
+        if t and fails.get(t, 0) >= 2:
+            continue                                 # энэ загвар өмнө нь 2 удаа бүтэлгүйтсэн
+        fr = fetch(frag, settings, session, quiet=True, xhr=True, referer=url)
+        if not fr or same_page(fr, raw):
+            if t:
+                fails[t] = fails.get(t, 0) + 1
             continue
-        _, cs2 = extract_comments(fr, site, url, title_override=title)
+        _, cs2 = extract_comments(fr, site, url, title_override=title, fragment=True)
         if cs2:
             if t:
-                site["_tmpl"] = t              # энэ сайтын хаягийн загварыг цээжиллээ
+                site["_tmpl"] = t                    # энэ сайтын хаягийн загварыг цээжиллээ
             return title, cs2, frag
 
     site["_probe_fail"] = site.get("_probe_fail", 0) + 1
@@ -1516,12 +2605,35 @@ def run_site(site, cfg, session, args):
 
     log("-> %s" % name)
 
+    counts, ok_pages, found = {}, set(), []
     if site.get("mode") == "wordpress":
         comments = extract_wordpress(site, settings, session)
         pages_scanned = 1
+    elif site.get("mode") == "feed":
+        comments = extract_feed(site, settings, session)
+        pages_scanned = 1
     else:
+        d = site.get("discover") or {}
+        max_pages = int(d.get("max_pages", 15))
+        counts = {}
+        found = discover_links(site, settings, session, counts)
         pages = list(site.get("pages", []))
-        pages += discover_links(site, settings, session)
+        if counts and site.get("use_counts", True):
+            # Нүүр хуудсан дээр сэтгэгдлийн тоо харагддаг сайт: тоо нь ӨӨРЧЛӨГДСӨН мэдээг л
+            # нээнэ. Ингэснээр хуучин мэдээн дээрх шинэ сэтгэгдлийг ч алдахгүй, хүсэлт цөөн.
+            stored = load_counts(name)
+            changed, unknown = [], []
+            for u in found[:int(d.get("max_scan", 80))]:
+                if u in counts:
+                    if counts[u] > 0 and stored.get(u) != counts[u]:
+                        changed.append(u)
+                else:
+                    unknown.append(u)
+            pages += changed + unknown[:max_pages]
+            skipped = len(found[:int(d.get("max_scan", 80))]) - len(changed) - len(unknown)
+        else:
+            pages += found[:max_pages]
+            skipped = 0
         seen_pages, uniq = set(), []
         for p in pages:
             if p not in seen_pages:
@@ -1529,23 +2641,37 @@ def run_site(site, cfg, session, args):
                 uniq.append(p)
         pages = uniq
         comments, pages_scanned = [], 0
+        ok_pages = set()
         told = False
         for url in pages:
             pages_scanned += 1
             _, cs, src = harvest(url, site, settings, session)
+            if src != "error":
+                ok_pages.add(url)
             if cs and src.startswith("http") and not told:
                 log("   сэтгэгдлийг тусдаа хаягаас уншиж байна: %s" % src)
                 told = True
             comments.extend(cs)
             time.sleep(settings.get("request_delay_seconds", 1.0))
+        if skipped:
+            log("   (%d мэдээний сэтгэгдлийн тоо өөрчлөгдөөгүй тул алгаслаа)" % skipped)
 
-    # шинэ сэтгэгдлүүдийг ялгах
-    fresh = []
+    # шинэ сэтгэгдлүүдийг ялгах.
+    # ID-аас гадна (хуудас + текст)-ийн хэшээр давхар шалгана: сайт бүтцээ өөрчилж
+    # ID-ний хэлбэр солигдсон ч ижил сэтгэгдэл дахин илгээгдэхгүй.
+    prefix = site.get("key_prefix", name)
+    fresh, batch = [], set()
     for cm in comments:
-        key = "%s|%s" % (site.get("key_prefix", name), cm["id"])
-        if key in state:
+        key = "%s|%s" % (prefix, cm["id"])
+        tkey = None
+        if not str(cm["id"]).startswith("h"):
+            tkey = "%s|t:%s" % (prefix, sha("%s|%s" % (cm.get("page", ""), cm["text"])))
+        if key in state or key in batch or (tkey and (tkey in state or tkey in batch)):
             continue
-        fresh.append((key, cm))
+        batch.add(key)
+        if tkey:
+            batch.add(tkey)
+        fresh.append(((key, tkey), cm))
 
     log("   %d хуудас, %d сэтгэгдэл, шинэ: %d" % (pages_scanned, len(comments), len(fresh)))
 
@@ -1553,23 +2679,44 @@ def run_site(site, cfg, session, args):
     if site.get("newest_first", True):
         fresh.reverse()
 
-    if args.seed:
+    def mark(keys):
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        for key, _ in fresh:
-            state[key] = stamp
+        for k in keys:
+            if k:
+                state[k] = stamp
+
+    def store_counts():
+        """Бүрэн боловсруулсан мэдээнүүдийн сэтгэгдлийн тоог хадгална."""
+        if site.get("mode") in ("wordpress", "feed") or not counts:
+            return
+        # Илгээгдээгүй (хязгаарт хүрсэн) сэтгэгдэлтэй мэдээний тоог хадгалахгүй -
+        # дараагийн удаа дахин нээж үлдсэнийг нь илгээнэ.
+        pending = {cm.get("page") for keys, cm in fresh
+                   if not all(k in state for k in keys if k)}
+        stored = load_counts(name)
+        for u in ok_pages:
+            if u in counts and u not in pending:
+                stored[u] = counts[u]
+        keep = set(found)
+        save_counts(name, {u: n for u, n in stored.items() if u in keep})
+
+    if args.seed:
+        for keys, _ in fresh:
+            mark(keys)
         save_state(name, state)
+        store_counts()
         log("   OK: %d сэтгэгдлийг 'уншсан' гэж тэмдэглэлээ (илгээгээгүй)" % len(fresh))
         return 0
 
     cap = args.limit if args.limit is not None else int(settings.get("max_send_per_run", 20))
 
-    for key, cm in fresh:
+    for keys, cm in fresh:
         if sent >= cap:
             log("   ... хязгаарт хүрлээ (%d). Үлдсэнийг дараагийн удаа илгээнэ." % cap)
             break
         if not passes_filter(cm, site):
             if not args.dry_run:
-                state[key] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                mark(keys)
             continue
         msg = format_message(cm, site, cfg)
         if args.dry_run:
@@ -1580,7 +2727,7 @@ def run_site(site, cfg, session, args):
         if ok:
             sent += 1
             if not args.dry_run:                # --dry-run үед юу ч тэмдэглэхгүй
-                state[key] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                mark(keys)
                 state = save_state(name, state)  # давхар илгээхээс сэргийлж тухай бүрд хадгална
                 time.sleep(settings.get("send_delay_seconds", 3))
         else:
@@ -1589,6 +2736,7 @@ def run_site(site, cfg, session, args):
 
     if not args.dry_run:
         save_state(name, state)
+        store_counts()
     return sent
 
 
