@@ -190,7 +190,7 @@
     },
     {
       "name": "ikon.mn",
-      "enabled": true,
+      "enabled": false,
       "mode": "auto",
       "newest_first": true,
       "title_selector": "h1",
