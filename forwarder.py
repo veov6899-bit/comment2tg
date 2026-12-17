@@ -559,7 +559,7 @@ HINT_RE = re.compile(r"comment|setgegdel|coment|koment|reply|discus|otziv|review
                      r"|сэтгэгдэл|коммент|хариулт", re.I)
 # Товчилсон нэрс: .cmt, .cmnt-list, .commtext (Hacker News), commentList (camelCase) гэх мэт
 _HINT_SPLIT = re.compile(r"[^0-9A-Za-zЀ-ӿ]+|(?<=[a-z])(?=[A-Z])")
-_HINT_ABBR = re.compile(r"(?:cmn?ts?|comms?|comm(?:text|box|list|item|body|wrap|area|block|tree)"
+_HINT_ABBR = re.compile(r"(?:cmn?ts?|comms?|com|comm(?:text|box|list|item|body|wrap|area|block|tree)"
                         r"|kom+ent\w*|otzyv\w*)\d*$")
 
 
@@ -751,7 +751,13 @@ _SKIP_CHILD_TAGS = {"script", "style", "form", "textarea", "input", "button", "b
 
 
 def _hint_el(el):
-    return has_hint(" ".join(el.get("class") or []) + " " + (el.get("id") or ""))
+    blob = " ".join(el.get("class") or []) + " " + (el.get("id") or "")
+    if has_hint(blob):
+        return True
+    for attr in el.attrs:
+        if attr.startswith("data-") and has_hint(attr):
+            return True
+    return False
 
 
 def _find_root(soup):
