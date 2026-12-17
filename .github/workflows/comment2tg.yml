@@ -2,27 +2,61 @@ name: comment2tg
 
 # Сайтуудын шинэ сэтгэгдлийг Telegram суваг руу дамжуулна.
 #
-# ЯАГААД ИЙМ БҮТЭЦТЭЙ ВЭ:
-# GitHub-ын "*/5 минут тутам" гэсэн хуваарь бодит байдалд найдваргүй (огт асахгүй байх нь бий).
-# Тиймээс нэг ажиллагаа 58 минут үргэлжилж, ДОТРОО 5 минут тутам шалгадаг болгосон.
-# Ингэснээр GitHub цагт ганц удаа асаахад л хангалттай — цагийн хуваарь илүү найдвартай болно.
+# ХЭРХЭН ТАСРАЛТГҮЙ АЖИЛЛАДАГ ВЭ ("гинж"):
+#   1. check   - энэ ажиллагаа ажиллах эсэхийг шийднэ. Хагас цаг тутмын хяналт (cron) гинж
+#                амьд байвал ~15 секундэд юу ч хийлгүй дуусна.
+#   2. forward - forwarder.py ~5.5 цаг ажиллаж, ДОТРОО 5 минут тутам шалгана.
+#   3. next    - дуусахдаа ДАРААГИЙН ажиллагааг өөрөө асаана (GitHub-ийн өөрийн GITHUB_TOKEN-оор).
+#                Тиймээс токен, cron-job.org хэрэггүй, хугацаа нь дуусах зүйл алга.
+#
+# Код (forwarder.py гэх мэт) push хийхэд ажиллаж буй ажиллагаа 5 минутын дотор дуусч,
+# шинэ кодоор шууд дахин эхэлнэ. sites.json-ийн өөрчлөлтийг ажиллаж буй нь өөрөө уншина.
+#
+# БҮР ЗОГСООХ бол: Actions -> comment2tg -> "..." -> Disable workflow.
+
+run-name: "${{ github.event_name == 'schedule' && 'хяналт: гинж амьд эсэх' || github.event_name == 'push' && 'шинэ код: сэтгэгдэл дамжуулах' || 'сэтгэгдэл дамжуулах' }}"
 
 on:
   schedule:
-    - cron: "7 * * * *"        # цаг тутам (:07 минутад - оргил ачааллаас зайлсхийв)
-  workflow_dispatch:            # гараар ажиллуулах товч
+    - cron: "17,47 * * * *"       # хяналт: гинж тасарсан бол сэргээнэ
+  workflow_dispatch:               # гинж өөрөө үүгээр асаана (гараар дарсан ч хор хөнөөлгүй)
+  push:
+    branches: [main]
+    paths:                         # зөвхөн код өөрчлөгдөхөд (sites.json, state-д хамаагүй)
+      - forwarder.py
+      - requirements.txt
+      - .github/**
 
 permissions:
-  contents: write               # "уншсан" тэмдэглэгээг репод буцааж хадгалахын тулд
-
-concurrency:
-  group: comment2tg             # хоёр ажиллагаа зэрэг явж давхар илгээхээс сэргийлнэ
-  cancel-in-progress: false
+  contents: write                  # "уншсан" тэмдэглэгээг репод буцааж хадгалахын тулд
+  actions: write                   # дараагийн ажиллагааг өөрөө асаахын тулд
 
 jobs:
-  forward:
+  check:
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.c.outputs.go }}
+      start: ${{ steps.c.outputs.start }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+
+      - id: c
+        name: Ажиллах эсэхийг шийдэх
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/chain.py check
+
+  forward:
+    needs: check
+    if: needs.check.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    concurrency:
+      group: comment2tg            # хоёр ажиллагаа зэрэг явж давхар илгээхээс сэргийлнэ
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
 
@@ -39,11 +73,11 @@ jobs:
           git config user.name "comment2tg"
           git config user.email "actions@users.noreply.github.com"
 
-      - name: Шинэ сэтгэгдлийг дамжуулах (58 минут, 5 минут тутам шалгана)
+      - name: Шинэ сэтгэгдлийг дамжуулах (~5.5 цаг, 5 минут тутам шалгана)
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python forwarder.py --loop --max-runtime 58 --git-sync
+        run: python forwarder.py --loop --max-runtime 330 --git-sync
 
       - name: Эцэст нь тэмдэглэгээг хадгалах
         if: always()
@@ -56,3 +90,23 @@ jobs:
             git pull --rebase --autostash
             git push
           fi
+
+  next:
+    needs: [check, forward]
+    if: ${{ !cancelled() && needs.check.outputs.go == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: comment2tg-next
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+
+      - name: Дараагийн ажиллагааг асаах
+        env:
+          GH_TOKEN: ${{ github.token }}
+          START: ${{ needs.check.outputs.start }}
+          RESULT: ${{ needs.forward.result }}
+        run: python3 .github/chain.py next

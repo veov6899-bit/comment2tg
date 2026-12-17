@@ -2858,6 +2858,24 @@ def cmd_toggle(cfg, name, mode):
     log("Унтраалттай:   %s" % (", ".join(n for n in names if n not in on) or "(байхгүй)"))
 
 
+# Эдгээр файл git pull-ээр өөрчлөгдвөл (шинэ код ирвэл) үүлэн дээрх давталт дуусч,
+# дараагийн ажиллагаа нь шинэ кодоор эхэлнэ (.github/chain.py гинж).
+CODE_FILES = ("forwarder.py", "requirements.txt",
+              os.path.join(".github", "workflows", "comment2tg.yml"),
+              os.path.join(".github", "chain.py"))
+
+
+def code_fingerprint():
+    h = hashlib.sha1()
+    for rel in CODE_FILES:
+        try:
+            with open(os.path.join(BASE_DIR, rel), "rb") as f:
+                h.update(f.read())
+        except Exception:
+            h.update(b"-")
+    return h.hexdigest()
+
+
 def git_sync():
     """
     Үүлэн дээр ажиллаж байхад 'уншсан' тэмдэглэгээг репод буцааж хадгална.
@@ -2910,7 +2928,15 @@ def main():
     ap.add_argument("--config", default=None, help="өөр тохиргооны файл ашиглах (default: sites.json)")
     args = ap.parse_args()
 
-    cfg = load_config(args.config)
+    try:
+        cfg = load_config(args.config)
+    except ValueError as e:
+        # Үүлэн дээр sites.json эвдэрсэн бол (гараар засахад таслал мартах гэх мэт) унахгүй:
+        # засвар push хийгдэхийг хүлээгээд өөрөө үргэлжилнэ.
+        if not (args.loop and args.git_sync):
+            raise
+        log("! sites.json-д алдаа байна, засвар ирэхийг хүлээнэ: %s" % e)
+        cfg = {}
     settings = cfg.get("settings", {})
     set_emoji_filter(cfg)
     session = requests.Session()
@@ -2952,14 +2978,18 @@ def main():
 
     sites = select_sites(cfg)
     if not sites:
-        log("Ажиллуулах сайт алга (sites.json дотор enabled=true эсэхийг шалгана уу)")
-        return
+        if args.site or not args.loop:
+            log("Ажиллуулах сайт алга (sites.json дотор enabled=true эсэхийг шалгана уу)")
+            return
+        # Давталтын горимд гарахгүй: сайт асаахад (sites.json) өөрөө эхэлнэ
+        log("Асаалттай сайт алга. Сайт асаахад давталт өөрөө эхэлнэ.")
 
     interval = int(settings.get("interval_seconds", 300))
 
     started = time.time()
     deadline = started + args.max_runtime * 60 if args.max_runtime else None
     cfg_sig = cfg_fingerprint()
+    code_sig = code_fingerprint()
 
     while True:
         # Тохиргоо өөрчлөгдсөн эсэхийг мөчлөг бүрд шалгана.
@@ -2991,6 +3021,9 @@ def main():
 
         if args.git_sync and not args.dry_run:
             git_sync()
+            if args.loop and code_fingerprint() != code_sig:
+                log("Шинэ код ирлээ -> энэ ажиллагааг дуусгалаа, дараагийнх нь шинэ кодоор эхэлнэ.")
+                break
 
         if not args.loop:
             break
